@@ -4690,14 +4690,17 @@ export class PageSession {
         if (item.state === 'deferred' && !this.shouldDeferFar(item)) {
           if (this.tryCoalesce(item)) continue;
           item.state = 'queued';
+          this.noteProgressDirty();
         } else if (item.state === 'queued' && this.shouldDeferFar(item)) {
           this.removeCoalescedItem(item);
           item.state = 'deferred';
+          this.noteProgressDirty();
           continue;
         }
       } else if (!eco && item.state === 'deferred') {
         if (item.role === 'page' && this.tryCoalesce(item)) continue;
         item.state = 'queued';
+        this.noteProgressDirty();
       }
       if (item.state === 'queued') queued.push(item);
     }
