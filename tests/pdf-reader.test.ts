@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { PdfSession } from '@/pdf/session';
 import {
   focusedPdfPage,
   PdfOcrModelMissingError,
@@ -291,6 +292,14 @@ function intersect(host: HTMLElement, top = 20): void {
   );
 }
 
+function leaveBand(host: HTMLElement): void {
+  const record = observerRecords[0];
+  record?.callback(
+    [{ target: host, isIntersecting: false } as unknown as IntersectionObserverEntry],
+    record as unknown as IntersectionObserver,
+  );
+}
+
 function stubCanvas(): void {
   HTMLCanvasElement.prototype.getContext = (() => ({
     setTransform: () => undefined,
@@ -345,6 +354,194 @@ describe('PdfReader viewport observer', () => {
     vi.unstubAllGlobals();
     document.head.replaceChildren();
     document.body.replaceChildren();
+  });
+
+  it('tracks the larger visible page inside the preload band, without scanning the book', () => {
+    vi.stubGlobal('IntersectionObserver', FakeIntersectionObserver);
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+    vi.stubGlobal('innerHeight', 400);
+    stubCanvas();
+
+    const frames: FrameRequestCallback[] = [];
+    const schedule = vi
+      .spyOn(window, 'requestAnimationFrame')
+      .mockImplementation((callback) => frames.push(callback));
+    const cancel = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => undefined);
+    const focus = vi.spyOn(PdfSession.prototype, 'focusPage');
+    let scroll = 0;
+    let reads = 0;
+    const bounds = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        reads += 1;
+        return viewportRect(Number(this.dataset.page ?? 0) * 300 - scroll);
+      });
+    const toolbar = document.createElement('header');
+    // At scroll 80 page 1 covers 200px and page 2 covers 180px, but 50px of page 1
+    // are behind the sticky toolbar. Neither page crossed the observer's preload margin.
+    toolbar.getBoundingClientRect = () => viewportRect(-230);
+    const root = document.createElement('div');
+    const reader = new PdfReader(root, geometries(100), {
+      document: fakeDocument({ count: 0 }, 100),
+      engine: silentEngine,
+      toolbar,
+      labels,
+      targetLanguage: 'ja',
+      form: 'plain',
+      onProgress: () => undefined,
+    });
+    try {
+      const fire = () => window.dispatchEvent(new Event('scroll'));
+      focus.mockClear();
+      reads = 0;
+      scroll = 40;
+      fire();
+      scroll = 80;
+      fire();
+      expect(reads).toBe(0);
+      expect(frames).toHaveLength(1);
+      frames.shift()?.(0);
+      expect(focus).toHaveBeenCalledExactlyOnceWith(1);
+      expect(reads).toBeLessThan(10);
+      fire();
+      frames.shift()?.(16);
+      expect(focus).toHaveBeenCalledTimes(1);
+      scroll = 0;
+      fire();
+      frames.shift()?.(32);
+      expect(focus).toHaveBeenLastCalledWith(0);
+      fire();
+      const pending = schedule.mock.results.at(-1)?.value;
+      reader.destroy();
+      expect(cancel).toHaveBeenCalledWith(pending);
+      const count = schedule.mock.calls.length;
+      fire();
+      expect(schedule).toHaveBeenCalledTimes(count);
+    } finally {
+      reader.destroy();
+      bounds.mockRestore();
+      focus.mockRestore();
+      schedule.mockRestore();
+      cancel.mockRestore();
+    }
+  });
+
+  it('keeps short pages drawn across focus changes and releases on a distant exit', async () => {
+    vi.stubGlobal('IntersectionObserver', FakeIntersectionObserver);
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+    vi.stubGlobal('innerHeight', 800);
+    stubCanvas();
+    let scroll = 0;
+    const bounds = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        return new DOMRect(0, Number(this.dataset.page ?? 0) * 100 - scroll, 500, 80);
+      });
+    const root = document.createElement('div');
+    const renders = { count: 0 };
+    const stale = Promise.withResolvers<void>();
+    const cancel = vi.fn();
+    const reader = new PdfReader(
+      root,
+      geometries(12).map((g) => ({ ...g, width: 500, height: 80 })),
+      {
+        document: {
+          ...fakeDocument(renders, 12),
+          getPage: async (number) => ({
+            ...fakePage(renders),
+            render: () => {
+              renders.count += 1;
+              return number === 12 && !cancel.mock.calls.length
+                ? { promise: stale.promise, cancel }
+                : { promise: Promise.resolve() };
+            },
+          }),
+        },
+        engine: silentEngine,
+        labels,
+        targetLanguage: 'ja',
+        form: 'plain',
+        onProgress: () => undefined,
+      },
+    );
+    try {
+      const last = pageHost(root, 11);
+      const width = () =>
+        last.querySelector<HTMLCanvasElement>('.sakutto-page__pane--translated canvas')?.width;
+      await vi.waitFor(() => expect(renders.count).toBe(12));
+      for (scroll of [100, 400, 0]) {
+        window.dispatchEvent(new Event('scroll'));
+        await new Promise((resolve) => window.requestAnimationFrame(resolve));
+        expect(width()).toBeGreaterThan(0);
+      }
+      leaveBand(last);
+      expect(width()).toBe(0);
+      expect(cancel).toHaveBeenCalledOnce();
+      intersect(last, 1000);
+      await vi.waitFor(() => expect(width()).toBeGreaterThan(0));
+      stale.reject(new Error('late failure after re-entry'));
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+      expect(last.dataset.renderFailed).toBeUndefined();
+      expect(width()).toBeGreaterThan(0);
+      expect(renders.count).toBe(13);
+    } finally {
+      stale.resolve();
+      reader.destroy();
+      bounds.mockRestore();
+    }
+  });
+
+  it('parses the newly visible scan next without duplicating in-flight OCR', async () => {
+    vi.stubGlobal('IntersectionObserver', FakeIntersectionObserver);
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+    vi.stubGlobal('innerHeight', 400);
+    ocrCanvas();
+    const waiting = Promise.withResolvers<void>();
+    const recognize = vi.fn(async () => {
+      await waiting.promise;
+      return scannedResult;
+    });
+    const extracted: number[] = [];
+    let scroll = 0;
+    const bounds = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        return viewportRect(Number(this.dataset.page ?? 0) * 300 - scroll);
+      });
+    const reader = new PdfReader(document.createElement('div'), geometries(4), {
+      ocr: { recognize },
+      document: {
+        ...fakeDocument({ count: 0 }, 4),
+        getPage: async (number) => ({
+          ...fakePage({ count: 0 }),
+          getTextContent: async () => {
+            extracted.push(number);
+            return { items: [], styles: {} };
+          },
+        }),
+      },
+      engine: silentEngine,
+      labels,
+      targetLanguage: 'ja',
+      form: 'plain',
+      onProgress: () => undefined,
+    });
+    try {
+      await vi.waitFor(() => expect(recognize).toHaveBeenCalledOnce());
+      scroll = 560;
+      window.dispatchEvent(new Event('scroll'));
+      await new Promise((resolve) => window.requestAnimationFrame(resolve));
+      expect(extracted).toEqual([1]);
+      waiting.resolve();
+      await vi.waitFor(() => expect(reader.parsedPages()).toHaveLength(4));
+      expect(recognize).toHaveBeenCalledTimes(4);
+      expect(extracted.slice(0, 2)).toEqual([1, 3]);
+      expect(extracted.toSorted()).toEqual([1, 2, 3, 4]);
+    } finally {
+      reader.destroy();
+      waiting.resolve();
+      bounds.mockRestore();
+    }
   });
 
   it('can prefetch forward after inspecting an unparsed reference on the previous page', async () => {
@@ -928,6 +1125,7 @@ describe('PdfReader viewport observer', () => {
     for (let index = 0; index < pages; index += 1) {
       placeHost(pageHost(root, index), index === 9 ? 10 : 2400 + index * 400);
     }
+    leaveBand(pageHost(root, 2));
     intersect(pageHost(root, 9), 10);
     const dropped = Date.now();
     while (cancelled[2] === 0 && Date.now() - dropped < 1000) {
