@@ -27,6 +27,12 @@ function framedTop(block: LayoutBlock): number {
   return block.frame ? Math.max(block.box.y, block.frame.y + BORDER_PAD) : block.box.y;
 }
 
+function framedCoverBudget(block: LayoutBlock): number {
+  return block.frame
+    ? Math.max(0, boxBottom(block.frame) - framedTop(block) - BORDER_PAD)
+    : Infinity;
+}
+
 function leftColumnPaintCap(gutter: number): number {
   return gutter + COVER_LINE_PAD_X;
 }
@@ -197,29 +203,48 @@ export function fitTranslation(
   const room = block.room.width > 0 ? block.room.width : block.box.width;
   const expandedWidth =
     pageWidth > 0 && columnCap === null && width > Math.min(room, block.box.width);
-  const fitAt = (
-    width: number,
-    singleLine = block.singleLine,
-    compactLabel = false,
-  ): FitResult => ({
-    ...fitText(
-      {
-        box: fitBox(block, width),
-        growBudget,
-        fontSize: block.fontSize,
-        lineHeight: block.lineHeight,
-        width,
-        measure,
-        role: block.role,
-        singleLine,
-        ...(compactLabel ? { compactLabel } : {}),
-        ...(block.floatInset ? { floatInset: block.floatInset } : {}),
-      },
-      translation,
-      target,
-    ),
-    expandedWidth,
-  });
+  const maxCoverHeight = framedCoverBudget(block);
+  const minCoverHeight = block.frame ? block.box.height + descenderPad(block.fontSize) : 0;
+  const fitAt = (width: number, singleLine = block.singleLine, compactLabel = false): FitResult => {
+    const fitted: FitResult = {
+      ...fitText(
+        {
+          box: fitBox(block, width),
+          growBudget,
+          fontSize: block.fontSize,
+          lineHeight: block.lineHeight,
+          width,
+          measure,
+          role: block.role,
+          singleLine,
+          ...(compactLabel ? { compactLabel } : {}),
+          ...(block.floatInset ? { floatInset: block.floatInset } : {}),
+        },
+        translation,
+        target,
+      ),
+      expandedWidth,
+    };
+    if (!fitted.fits || Math.max(minCoverHeight, fitted.height) <= maxCoverHeight) {
+      return fitted;
+    }
+    const visibleCount =
+      minCoverHeight <= maxCoverHeight && fitted.lineHeight > 0
+        ? Math.max(0, Math.min(fitted.lines.length, Math.floor(maxCoverHeight / fitted.lineHeight)))
+        : 0;
+    return {
+      fits: false,
+      fontSize: fitted.fontSize,
+      lineHeight: fitted.lineHeight,
+      lines: fitted.lines,
+      height: fitted.height,
+      visibleLines: fitted.lines.slice(0, visibleCount),
+      width: fitted.width,
+      ...(fitted.indentedLines !== undefined ? { indentedLines: fitted.indentedLines } : {}),
+      ...(fitted.indentWidth !== undefined ? { indentWidth: fitted.indentWidth } : {}),
+      ...(fitted.expandedWidth !== undefined ? { expandedWidth: fitted.expandedWidth } : {}),
+    };
+  };
   let fit = fitAt(width);
   const drawnX =
     block.frame || inlineProseFragment(block) ? block.box.x : Math.min(block.box.x, block.room.x);
@@ -700,7 +725,7 @@ export function drawnBox(block: LayoutBlock, fit: FitResult, wrap = 0, pageWidth
   if (block.singleLine === true) {
     return {
       x: block.box.x,
-      y: block.box.y,
+      y: framedTop(block),
       width: capToPage(block.box.width, block.box.x, pageWidth),
       height,
     };
@@ -717,9 +742,7 @@ export function drawnBox(block: LayoutBlock, fit: FitResult, wrap = 0, pageWidth
     x,
     y: framedTop(block),
     width,
-    height: block.frame
-      ? Math.min(height, boxBottom(block.frame) - framedTop(block) - BORDER_PAD)
-      : height,
+    height,
   };
 }
 

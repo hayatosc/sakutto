@@ -96,6 +96,75 @@ describe('placePage', () => {
     expect(entry?.paint).toBe(false);
   });
 
+  it('requires room inside the frame to cover source descenders instead of clamping the background', () => {
+    // Baseline 113.8 at 14pt needs 14 * 0.22 = 3.08pt below the baseline (to 116.88pt) so
+    // descenders like "g" and "y" do not peek out under a clamped cover above a 117pt border.
+    const lines = groupLines([piece('Testing strategy', 99, 113.8, 96, { em: 14 })]);
+    const tightFrame = { x: 90, y: 92, width: 120, height: 25 };
+    const tightLayout = layoutPage(
+      lines,
+      { images: [], frames: [tightFrame] },
+      { width: 600, height: 800 },
+    );
+    const [tight] = placePage({
+      layout: tightLayout,
+      translationOf: () => '検証方針',
+      target: 'ja',
+      measure: (_b, t, s) => measure(t, s),
+      pageHeight: 800,
+    });
+    expect(tight?.block.frame).toEqual(tightFrame);
+    expect(tight?.fit?.fits).toBe(false);
+    expect(tight?.paint).toBe(false);
+    expect(tight?.overflow).toBe(true);
+    expect(tight?.drawn).toBeNull();
+
+    // Once the bottom border leaves room for `block.box.height + descenderPad(14)` plus the
+    // 1pt border clearance (bottom >= 117.88pt), the full cover paints without clipping.
+    const roomyFrame = { x: 90, y: 92, width: 120, height: 26 };
+    const roomyLayout = layoutPage(
+      lines,
+      { images: [], frames: [roomyFrame] },
+      { width: 600, height: 800 },
+    );
+    const [roomy] = placePage({
+      layout: roomyLayout,
+      translationOf: () => '検証方針',
+      target: 'ja',
+      measure: (_b, t, s) => measure(t, s),
+      pageHeight: 800,
+    });
+    expect(roomy?.block.frame).toEqual(roomyFrame);
+    expect(roomy?.paint).toBe(true);
+    expect(roomy?.overflow).toBe(false);
+    expect(verticalCut(roomy!)).toBe(0);
+    expect(roomy!.drawn!.y + roomy!.drawn!.height).toBeCloseTo(113.8 + 14 * COVER_DESCENDER_EM, 5);
+    expect(roomy!.drawn!.y + roomy!.drawn!.height).toBeLessThanOrEqual(
+      roomyFrame.y + roomyFrame.height - 1,
+    );
+
+    // Multi-line framed prose whose final 10pt line sits at y=108..118 inside a y=88..120 frame:
+    // a 2-line translation fits above y=119, but covering the final line's descenders needs 120.2pt.
+    const multiLines = groupLines([
+      piece('Overview of the pipeline', 99, 104, 130, { em: 10 }),
+      piece('and greedy scheduling', 99, 118, 122, { em: 10 }),
+    ]);
+    const multiTight = layoutPage(
+      multiLines,
+      { images: [], frames: [{ x: 90, y: 88, width: 160, height: 32 }] },
+      { width: 600, height: 800 },
+    );
+    const [multiEntry] = placePage({
+      layout: multiTight,
+      translationOf: () => 'パイプラインと貪欲法の構成',
+      target: 'ja',
+      measure: (_b, t, s) => measure(t, s),
+      pageHeight: 800,
+    });
+    expect(multiEntry?.paint).toBe(false);
+    expect(multiEntry?.overflow).toBe(true);
+  });
+
   it('bounds a paragraph by its enclosing panel but ignores a partially intersecting frame', () => {
     const lines = groupLines([
       piece(
