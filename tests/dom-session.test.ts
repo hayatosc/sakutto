@@ -1651,6 +1651,64 @@ describe('page session', () => {
     expect(perf.domWriteMs).toBeGreaterThanOrEqual(0);
   });
 
+  it('coalesces intermediate perf writes but keeps the final block trace complete', async () => {
+    document.documentElement.lang = 'en';
+    const blockCount = 24;
+    document.body.innerHTML = Array.from(
+      { length: blockCount },
+      (_, index) => `<p>Article paragraph ${String(index)} has enough prose to translate.</p>`,
+    ).join('');
+    const descriptor = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
+    if (!descriptor?.set) throw new Error('textContent setter is missing');
+    let perfWrites = 0;
+    Object.defineProperty(Node.prototype, 'textContent', {
+      configurable: true,
+      ...(descriptor.get === undefined ? {} : { get: descriptor.get }),
+      set(this: Node, value: string | null) {
+        if (this instanceof HTMLElement && this.localName === 'sakutto-perf') perfWrites += 1;
+        descriptor.set?.call(this, value);
+      },
+    });
+    const session = start(
+      document,
+      immediate((text) => `訳 ${text}`),
+    );
+
+    try {
+      await session.translate();
+      await session.whenIdle();
+    } finally {
+      Object.defineProperty(Node.prototype, 'textContent', descriptor);
+    }
+
+    // First milestones and the final snapshot are immediate, but the two dozen completions
+    // must not each serialize the growing all-block payload again.
+    expect(perfWrites).toBeLessThan(blockCount);
+    const raw = document.querySelector('sakutto-perf')?.textContent ?? '';
+    const perf = JSON.parse(raw) as {
+      segments: { id: string; ms: number }[];
+      blocks: {
+        id: string;
+        index: number;
+        tag: string;
+        requestMs: number | null;
+        tokenMs: number | null;
+        writeMs: number | null;
+      }[];
+    };
+    expect(perf.segments).toHaveLength(blockCount);
+    expect(perf.blocks).toHaveLength(blockCount);
+    expect(perf.blocks.map((block) => block.index)).toEqual(
+      Array.from({ length: blockCount }, (_, index) => index),
+    );
+    for (const block of perf.blocks) {
+      expect(block.tag).toBe('p');
+      expect(block.requestMs).not.toBeNull();
+      expect(block.tokenMs).not.toBeNull();
+      expect(block.writeMs).not.toBeNull();
+    }
+  });
+
   it('tells the reveal which translations are the last of the page', async () => {
     document.documentElement.lang = 'en';
     const long = 'The harbour office logs every crossing and publishes the delays each month. ';
