@@ -694,6 +694,57 @@ describe('PdfSession stream handling', () => {
     });
   });
 
+  it('keeps a queued concise table retry when the reader scrolls to another page', async () => {
+    const calls: [string, boolean, boolean][] = [];
+    const waiting = Promise.withResolvers<void>();
+    const engine = engineOf(async function* (segments, options) {
+      const { id, text } = segments[0]!;
+      calls.push([text, options.bypassCache === true, !!options.context]);
+      if (text === 'Second label') await waiting.promise;
+      yield {
+        id,
+        final:
+          text === 'First label' && !options.context
+            ? '非常に長くて枠内には収まらない表の見出しです'
+            : '短い訳',
+      };
+    });
+    const session = new PdfSession({
+      engine,
+      targetLanguage: 'ja',
+      form: 'polite',
+      onChange: () => undefined,
+      measure,
+      concurrency: 1,
+    });
+    const layout = layoutOf('First label');
+    layout.blocks = ['First label', 'Second label'].map((text, index) => {
+      const box = { x: 109, y: 100 + index * 20, width: 62.7, height: 7 };
+      return block(text, {
+        box,
+        room: box,
+        role: 'label',
+        fontSize: 7,
+        lineHeight: 1.35,
+        tableCell: true,
+        tableCellRight: 178.9,
+        advance: box.width,
+      });
+    });
+    session.addPage(0, layout);
+    // The first label overflowed. Its retry is queued behind the second label.
+    await waitFor(() => calls.length === 2);
+    session.focusPage(1);
+    waiting.resolve();
+    await waitFor(() => session.progress().pending === 0);
+    expect(calls).toEqual([
+      ['First label', false, false],
+      ['Second label', false, false],
+      ['First label', true, true],
+    ]);
+    expect(session.pageBlocks(0)[0]).toMatchObject({ paint: true, overflow: false, attempts: 1 });
+  });
+
   it('does not use concise-label context when a table label already fits', async () => {
     const contexts: Array<string | undefined> = [];
     const engine = engineOf(async function* (segments, options) {

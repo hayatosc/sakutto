@@ -593,6 +593,7 @@ export class PdfSession {
       id: number;
       bypassCache: boolean;
       attempts: number;
+      conciseTableLabel: boolean;
     }[] = [];
     this.queue.remove((job) => {
       if (job.state.state !== 'queued') return false;
@@ -603,6 +604,7 @@ export class PdfSession {
         id: job.id,
         bypassCache: job.bypassCache === true,
         attempts: job.attempts,
+        conciseTableLabel: job.conciseTableLabel === true,
       });
       return true;
     });
@@ -611,7 +613,13 @@ export class PdfSession {
     // of reshuffling equal-priority blocks every time the reader scrolls.
     waiting.sort((left, right) => left.id - right.id);
     for (const entry of waiting) {
-      this.enqueue(entry.state, entry.page, entry.bypassCache, entry.attempts);
+      this.enqueue(
+        entry.state,
+        entry.page,
+        entry.bypassCache,
+        entry.attempts,
+        entry.conciseTableLabel,
+      );
     }
     this.pump();
   }
