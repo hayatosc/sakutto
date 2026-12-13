@@ -1374,13 +1374,17 @@ describe('PdfSession stream handling', () => {
   it('holds later pages until the gate page is down to its running tail', async () => {
     const started: string[] = [];
     let releaseEarly!: () => void;
-    let releaseTail!: () => void;
+    let releaseTailOne!: () => void;
+    let releaseTailTwo!: () => void;
     let releaseLater!: () => void;
     const earlyGate = new Promise<void>((resolve) => {
       releaseEarly = resolve;
     });
-    const tailGate = new Promise<void>((resolve) => {
-      releaseTail = resolve;
+    const tailOneGate = new Promise<void>((resolve) => {
+      releaseTailOne = resolve;
+    });
+    const tailTwoGate = new Promise<void>((resolve) => {
+      releaseTailTwo = resolve;
     });
     const laterGate = new Promise<void>((resolve) => {
       releaseLater = resolve;
@@ -1389,7 +1393,8 @@ describe('PdfSession stream handling', () => {
       const text = segments[0]?.text ?? '';
       started.push(text);
       if (text.includes('Early')) await earlyGate;
-      if (text.includes('Tail')) await tailGate;
+      if (text === 'Tail one.') await tailOneGate;
+      if (text === 'Tail two.') await tailTwoGate;
       if (text.includes('Later')) await laterGate;
       yield { id: segments[0]?.id ?? 'b1', final: '訳' };
     });
@@ -1425,8 +1430,8 @@ describe('PdfSession stream handling', () => {
         .slice(0, 3)
         .every((state) => state.state === 'done'),
     );
-    await waitFor(() => started.filter((text) => text.includes('Later')).length >= 4);
-    expect(started.filter((text) => text.includes('Later'))).toHaveLength(4);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(started.some((text) => text.includes('Later'))).toBe(false);
     expect(
       session
         .pageBlocks(0)
@@ -1434,7 +1439,12 @@ describe('PdfSession stream handling', () => {
         .map((state) => state.state),
     ).toEqual(['running', 'running']);
 
-    releaseTail();
+    releaseTailOne();
+    await waitFor(() => started.filter((text) => text.includes('Later')).length >= 4);
+    expect(started.filter((text) => text.includes('Later'))).toHaveLength(4);
+    expect(session.pageBlocks(0)[4]?.state).toBe('running');
+
+    releaseTailTwo();
     await waitFor(() => started.filter((text) => text.includes('Later')).length >= 5);
     releaseLater();
     await waitFor(() => [0, 1].every((page) => session.pageBlocks(page).every(isPdfBlockSettled)));

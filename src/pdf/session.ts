@@ -294,7 +294,7 @@ export const PDF_READER_GPU_PAGE_LOOKAHEAD = 2;
 const PDF_STREAM_LAYOUT_MS = 32;
 
 /** Later pages join only when the visible page is down to this many running blocks. */
-const PDF_GATE_TAIL_RUNNING = 2;
+const PDF_GATE_TAIL_RUNNING = 1;
 /** Lookahead jobs in flight at once, so their prompts cannot crowd out the visible tail. */
 const PDF_LOOKAHEAD_MAX_RUNNING = 4;
 
