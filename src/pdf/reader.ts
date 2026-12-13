@@ -1,5 +1,6 @@
 import type { AssetStatus } from '@sakutto/models/asset';
 import { DEFAULT_OCR_TIER, type OcrTier } from '@sakutto/models/ocr-catalog';
+import { ocrReadyForRecognition, ocrReadyToRetry } from '@/background/ocr-readiness';
 import type { Formality } from '@/shared/settings';
 import { isAbortError } from '@sakutto/core/engine/errors';
 import { MAX_OCR_DIMENSION, MAX_OCR_PIXELS } from '@/engine/offscreen/protocol';
@@ -131,7 +132,14 @@ export interface ReaderOptions {
   /** Reports progress to the page's toolbar. */
   onProgress: (state: ReaderProgress) => void;
   /** Optional scanned-page fallback. Construction does not load or download OCR models. */
-  ocr?: { recognize: PdfOcrRecognize; tier?: OcrTier } | undefined;
+  ocr?:
+    | {
+        recognize: PdfOcrRecognize;
+        tier?: OcrTier;
+        /** Local status check for a missing bundle only. Never on the first recognition path. */
+        inspect?: (tier: OcrTier) => Promise<AssetStatus<OcrTier> | null>;
+      }
+    | undefined;
   /** Starts the inline download on click. The reader never downloads on its own. */
   onOcrDownload?: ((tier: OcrTier) => Promise<boolean> | boolean) | undefined;
 }
@@ -225,7 +233,15 @@ export class PdfReader {
   private readonly geometryByIndex: ReadonlyMap<number, PageGeometry>;
   private pageLimit: number | null;
   private readonly ops: Record<string, number> | null;
-  private readonly ocr: { recognize: PdfOcrRecognize; tier?: OcrTier } | null;
+  private readonly ocr: NonNullable<ReaderOptions['ocr']> | null;
+  /** Only an actual recognition failure can close the gate. File reads also emit 'verifying'. */
+  private missingBundle: {
+    error: PdfOcrModelMissingError;
+    progress?: AssetStatus<OcrTier>;
+  } | null = null;
+  private bundleChecks = 0;
+  private bundleCheckTimer: ReturnType<typeof setTimeout> | null = null;
+  private ocrProgressRevision = 0;
   private pageOcr: PdfPageOcr | null = null;
   /** OCR recognition is language-independent: keep one instance per page across scroll-back. */
   private readonly pageOcrCache = new Map<number, PdfPageOcr>();
@@ -270,7 +286,7 @@ export class PdfReader {
     this.root.dataset.compare = 'false';
     this.root.dataset.bilingual = 'false';
     this.document = options.document;
-    this.labels = options.labels;
+    this.labels = { ...options.labels };
     this.onProgress = options.onProgress;
     this.geometries = [...geometries];
     this.geometryByIndex = new Map(geometries.map((geometry) => [geometry.index, geometry]));
@@ -620,9 +636,11 @@ export class PdfReader {
    * will ask the host to run. Called from the settings subscription while the reader is open.
    */
   setOcrTier(tier: OcrTier | undefined): void {
-    if (!this.ocr) return;
+    if (!this.ocr || (this.ocr.tier ?? DEFAULT_OCR_TIER) === (tier ?? DEFAULT_OCR_TIER)) return;
     if (tier === undefined) delete this.ocr.tier;
     else this.ocr.tier = tier;
+    this.pageOcr?.cancel();
+    this.retryOcr();
   }
 
   /** Pauses translating while the tab is hidden, and resumes when it is shown again. */
@@ -637,6 +655,17 @@ export class PdfReader {
 
   /** Retries pages whose OCR model download or runtime initialization failed. */
   retryOcr(): void {
+    // A different tab or the shared model folder may now have supplied the bundle.
+    this.bundleChecks = 0;
+    this.requeueOcr();
+  }
+
+  private requeueOcr(): void {
+    if (this.bundleCheckTimer !== null) clearTimeout(this.bundleCheckTimer);
+    this.bundleCheckTimer = null;
+    this.ocrProgressRevision += 1;
+    this.missingBundle = null;
+    this.ocrDownloadBusy = false;
     if (this.ocrRetryTimer !== null) clearTimeout(this.ocrRetryTimer);
     this.ocrRetryTimer = null;
     // Models that were missing when the page was parsed change everything about that failure:
@@ -654,35 +683,83 @@ export class PdfReader {
   }
 
   /**
-   * Mirrors an `ocr:progress` message on the pages waiting for the bundle. The reader only
-   * renders the state; the caller owns the decision to start the download.
+   * Mirrors an `ocr:progress` message and resumes waiting pages on readiness. Only the
+   * explicit download button starts a transfer.
    */
   updateOcrDownload(status: AssetStatus<OcrTier> | null): void {
-    if (!status || this.modelMissingOcr.size === 0) return;
-    if (status.id !== (this.ocr?.tier ?? DEFAULT_OCR_TIER)) return;
-    const busy = status.state === 'downloading' || status.state === 'verifying';
-    const finished = status.state === 'ready' || status.state === 'loaded';
-    this.ocrDownloadBusy = busy;
+    if (!status || this.destroyed || status.id !== (this.ocr?.tier ?? DEFAULT_OCR_TIER)) return;
+    // 'verifying' is emitted while the runtime reads even installed files; it is not
+    // evidence of a missing bundle, and need not be followed by 'ready'.
+    if (ocrReadyToRetry(status)) {
+      this.retryOcr();
+      return;
+    }
+    if (!this.missingBundle) return;
+    this.ocrProgressRevision += 1;
+    this.missingBundle.progress = status;
+    this.ocrDownloadBusy = status.state === 'downloading' || status.state === 'verifying';
     for (const page of this.modelMissingOcr) {
       const element = this.pageElements.get(page);
-      if (element?.host.dataset.ocrModelMissing !== 'true') continue;
-      const button = element.missing.querySelector<HTMLButtonElement>('.sakutto-ocr-download');
-      if (button) button.disabled = busy || finished;
-      if (status.state === 'error' && this.labels.ocrDownloadFailed) {
-        const text = element.missing.querySelector<HTMLElement>('.sakutto-ocr-message');
-        if (text) text.textContent = this.labels.ocrDownloadFailed;
-      }
-      const progress = element.missing.querySelector<HTMLElement>('.sakutto-ocr-progress');
-      if (!progress) continue;
-      progress.hidden = !busy || this.labels.ocrDownloadProgress === undefined;
-      if (!progress.hidden && this.labels.ocrDownloadProgress) {
-        progress.textContent = this.labels.ocrDownloadProgress(status);
-      }
+      if (element?.host.dataset.ocrModelMissing === 'true') this.paintOcrStatus(element, status);
     }
+  }
+
+  private paintOcrStatus(element: PageElement, status: AssetStatus<OcrTier>): void {
+    const button = element.missing.querySelector<HTMLButtonElement>('.sakutto-ocr-download');
+    if (button) button.disabled = !this.onOcrDownload || this.ocrDownloadBusy;
+    if (status.state === 'error' && this.labels.ocrDownloadFailed) {
+      const text = element.missing.querySelector<HTMLElement>('.sakutto-ocr-message');
+      if (text) text.textContent = this.labels.ocrDownloadFailed;
+    }
+    const progress = element.missing.querySelector<HTMLElement>('.sakutto-ocr-progress');
+    if (!progress) return;
+    progress.hidden = !this.ocrDownloadBusy || this.labels.ocrDownloadProgress === undefined;
+    if (!progress.hidden && this.labels.ocrDownloadProgress) {
+      progress.textContent = this.labels.ocrDownloadProgress(status);
+    }
+  }
+
+  /**
+   * Keep the old retry window for shared-folder changes or a missed ready message,
+   * but share one local status check per retry instead of rendering every scanned page.
+   * Even repeated contradictory replies (ready, then recognition says missing) are bounded.
+   */
+  private checkMissingBundle(): void {
+    const inspect = this.ocr?.inspect;
+    if (
+      !inspect ||
+      !this.visible ||
+      this.destroyed ||
+      this.bundleChecks >= PdfReader.MAX_OCR_PAGE_ATTEMPTS
+    )
+      return;
+    const attempt = this.bundleChecks++;
+    const check = async () => {
+      this.bundleCheckTimer = null;
+      if (!this.missingBundle || this.destroyed || !this.visible) return;
+      const missing = this.missingBundle;
+      const revision = this.ocrProgressRevision;
+      const tier = this.ocr?.tier ?? DEFAULT_OCR_TIER;
+      const status = await Promise.resolve()
+        .then(() => inspect(tier))
+        .catch(() => null);
+      if (this.destroyed || this.missingBundle !== missing || !this.visible) return;
+      if (status?.id === tier && revision === this.ocrProgressRevision) {
+        if (ocrReadyForRecognition(status)) {
+          this.requeueOcr();
+          return;
+        }
+        this.updateOcrDownload(status);
+      }
+      this.checkMissingBundle();
+    };
+    if (attempt === 0) void check();
+    else this.bundleCheckTimer = setTimeout(() => void check(), 1000 * 2 ** (attempt - 1));
   }
 
   /** Keeps the prompt's size in step with a tier changed in Settings while the reader is open. */
   setOcrDownloadLabel(label: string): void {
+    this.labels.ocrDownload = label;
     for (const page of this.modelMissingOcr) {
       const button = this.pageElements
         .get(page)
@@ -693,15 +770,17 @@ export class PdfReader {
 
   private async startOcrDownload(): Promise<void> {
     if (!this.onOcrDownload || this.ocrDownloadBusy) return;
+    this.ocrProgressRevision += 1;
     this.ocrDownloadBusy = true;
     this.setOcrDownloadBusy(true);
+    const tier = this.ocr?.tier ?? DEFAULT_OCR_TIER;
     let started: boolean;
     try {
-      started = (await this.onOcrDownload(this.ocr?.tier ?? DEFAULT_OCR_TIER)) !== false;
+      started = (await this.onOcrDownload(tier)) !== false;
     } catch {
       started = false;
     }
-    if (started) return;
+    if (started || this.destroyed || tier !== (this.ocr?.tier ?? DEFAULT_OCR_TIER)) return;
     this.ocrDownloadBusy = false;
     this.setOcrDownloadBusy(false);
     const message = this.labels.ocrDownloadFailed;
@@ -751,6 +830,7 @@ export class PdfReader {
     progress.setAttribute('role', 'status');
     prompt.append(progress);
     element.missing.replaceChildren(prompt);
+    if (this.missingBundle?.progress) this.paintOcrStatus(element, this.missingBundle.progress);
   }
 
   private clearOcrModelMissing(index: number, element?: PageElement | null): void {
@@ -761,6 +841,7 @@ export class PdfReader {
 
   destroy(): void {
     this.destroyed = true;
+    if (this.bundleCheckTimer !== null) clearTimeout(this.bundleCheckTimer);
     if (this.ocrRetryTimer !== null) clearTimeout(this.ocrRetryTimer);
     this.ocrRetryTimer = null;
     this.pageOcr?.cancel();
@@ -1127,12 +1208,15 @@ export class PdfReader {
             element.host.dataset.pageEmpty = 'true';
             element.missing.textContent = this.labels.ocrReading(next + 1, this.geometries.length);
           }
+          const tier = this.ocr.tier ?? DEFAULT_OCR_TIER;
+          if (this.missingBundle) throw this.missingBundle.error;
           const canvas = document.createElement('canvas');
           await renderPage(page, 2, canvas, {
             maxPixels: MAX_OCR_PIXELS,
             maxDimension: MAX_OCR_DIMENSION,
           }).promise;
-          if (this.destroyed || !this.visible) return;
+          if (this.destroyed || !this.visible || tier !== (this.ocr.tier ?? DEFAULT_OCR_TIER))
+            return;
           let pageOcr = this.pageOcrCache.get(next);
           if (!pageOcr) {
             pageOcr = createPdfPageOcr({
@@ -1149,6 +1233,7 @@ export class PdfReader {
           this.pageOcr = pageOcr;
           const ocrStartedAt = performance.now();
           const recognized = await pageOcr.run(canvas);
+          this.bundleChecks = 0;
           this.ocrDurations.set(next, performance.now() - ocrStartedAt);
           const hybrid = ocrResultToHybridPage(
             recognized.ocr,
@@ -1210,7 +1295,16 @@ export class PdfReader {
           else this.clearOcrModelMissing(next);
           const attempt = (this.ocrRetryAttempts.get(next) ?? 0) + 1;
           this.ocrRetryAttempts.set(next, attempt);
-          if (attempt >= PdfReader.MAX_OCR_PAGE_ATTEMPTS) {
+          // The parser is single-flight. After the first authoritative miss, all further
+          // scans can paint the same prompt directly until this tier becomes available.
+          if (error instanceof PdfOcrModelMissingError && !this.missingBundle) {
+            this.missingBundle = { error };
+            this.checkMissingBundle();
+          }
+          if (
+            error instanceof PdfOcrModelMissingError ||
+            attempt >= PdfReader.MAX_OCR_PAGE_ATTEMPTS
+          ) {
             this.retryableOcr.delete(next);
           } else {
             this.retryableOcr.add(next);

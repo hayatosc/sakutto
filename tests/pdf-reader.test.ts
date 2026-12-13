@@ -10,6 +10,8 @@ import type { PdfDocument, PdfPage } from '@/pdf/extract';
 import { paintedSourceEdges } from '@/pdf/raster-export';
 import type { PdfEngine } from '@/pdf/session';
 import { ocrPageTimeoutMs } from '@/engine/offscreen/protocol';
+import type { AssetStatus } from '@sakutto/models/asset';
+import type { OcrTier } from '@sakutto/models/ocr-catalog';
 import type { OcrResult } from '@sakutto/ocr/types';
 
 const labels: ReaderLabels = {
@@ -1134,6 +1136,256 @@ describe('PdfReader viewport observer', () => {
     // The backed-off page must not starve the page behind it.
     expect(requested).toContain(2);
     reader.destroy();
+  });
+
+  describe('scanned page model availability', () => {
+    const status = (
+      state: AssetStatus<OcrTier>['state'],
+      id: OcrTier = 'standard',
+    ): AssetStatus<OcrTier> => ({ id, state, progress: 0.5, received: 5, total: 10 });
+
+    function scan(inspect: (tier: OcrTier) => Promise<AssetStatus<OcrTier> | null>, count = 1) {
+      vi.stubGlobal('IntersectionObserver', FakeIntersectionObserver);
+      vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+      ocrCanvas();
+      const root = document.createElement('div');
+      Object.defineProperty(root, 'clientWidth', { configurable: true, get: () => 520 });
+      document.body.append(root);
+      const renders = { count: 0 };
+      const download = vi.fn(async () => true);
+      const recognize = vi.fn(async () => scannedResult);
+      const reader = new PdfReader(root, geometries(count), {
+        document: fakeDocument(renders, count),
+        engine: silentEngine,
+        labels,
+        targetLanguage: 'ja',
+        form: 'plain',
+        onProgress: () => undefined,
+        onOcrDownload: download,
+        ocr: { tier: 'standard', inspect, recognize },
+      });
+      return { reader, renders, recognize, download, root };
+    }
+
+    it.each(['absent', 'partial', 'downloading', 'verifying'] as const)(
+      'stops after a confirmed miss for a %s bundle and resumes all pages on readiness',
+      async (state) => {
+        vi.useFakeTimers();
+        const inspect = vi.fn(async () => status(state));
+        const { reader, root, renders, recognize, download } = scan(inspect, 3);
+        recognize.mockRejectedValueOnce(new PdfOcrModelMissingError('Need OCR'));
+        try {
+          reader.start();
+          await vi.advanceTimersByTimeAsync(65_000);
+          expect(reader.parsedPages()).toEqual([0, 1, 2]);
+          // Three display rasters plus only the first recognition, never a full retry per scan.
+          expect(renders.count).toBe(4);
+          expect(recognize).toHaveBeenCalledOnce();
+          expect(inspect).toHaveBeenCalledTimes(6);
+          expect(download).not.toHaveBeenCalled();
+          expect(root.querySelectorAll('[data-ocr-model-missing="true"]')).toHaveLength(3);
+          const busy = state === 'downloading' || state === 'verifying';
+          const buttons = [...root.querySelectorAll<HTMLButtonElement>('.sakutto-ocr-download')];
+          expect(buttons).toHaveLength(3);
+          expect(buttons.every((button) => button.disabled === busy)).toBe(true);
+          if (busy) expect(root.querySelector('.sakutto-ocr-progress')?.textContent).toBe('50%');
+          buttons[0]?.click();
+          expect(download).toHaveBeenCalledTimes(busy ? 0 : 1);
+          reader.updateOcrDownload(status('ready', 'high'));
+          await vi.advanceTimersByTimeAsync(0);
+          expect(renders.count).toBe(4);
+          reader.updateOcrDownload(status('ready'));
+          await vi.advanceTimersByTimeAsync(0);
+          expect(recognize).toHaveBeenCalledTimes(4);
+          expect(renders.count).toBe(7);
+          expect(root.querySelectorAll('.sakutto-ocr-download')).toHaveLength(0);
+          expect(reader.coverage(2)[0]?.sourceText).toBe(scannedResult.text);
+        } finally {
+          reader.destroy();
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it.each(['reader', 'another tab'] as const)(
+      'does not block installed OCR on file verification broadcasts from the %s',
+      async (source) => {
+        vi.useFakeTimers();
+        const inspect = vi.fn(() => new Promise<null>(() => undefined));
+        const { reader, root, recognize, renders } = scan(inspect, 3);
+        // Reading the installed weights also emits verifying, without a following ready.
+        const readFiles = () => {
+          reader.updateOcrDownload(status('verifying'));
+          reader.updateOcrDownload(status('verifying'));
+        };
+        if (source === 'another tab') readFiles();
+        else
+          recognize.mockImplementationOnce(async () => {
+            readFiles();
+            return scannedResult;
+          });
+        try {
+          reader.start();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(recognize).toHaveBeenCalledTimes(3);
+          expect(renders.count).toBe(6);
+          expect(inspect).not.toHaveBeenCalled();
+          expect(root.querySelectorAll('.sakutto-ocr-download')).toHaveLength(0);
+        } finally {
+          reader.destroy();
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it.each(['ready', 'loaded', 'loading'] as const)(
+      'resumes even without a ready broadcast if the host reports %s',
+      async (state) => {
+        vi.useFakeTimers();
+        const inspect = vi.fn(async () => status(state)).mockResolvedValueOnce(status('verifying'));
+        const { reader, recognize, root } = scan(inspect, 3);
+        recognize.mockRejectedValueOnce(new PdfOcrModelMissingError('Need OCR'));
+        try {
+          reader.start();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(recognize).toHaveBeenCalledOnce();
+          expect(root.querySelectorAll('.sakutto-ocr-download')).toHaveLength(3);
+          await vi.advanceTimersByTimeAsync(65_000);
+          expect(inspect).toHaveBeenCalledTimes(2);
+          expect(recognize).toHaveBeenCalledTimes(4);
+          expect(root.querySelectorAll('.sakutto-ocr-download')).toHaveLength(0);
+        } finally {
+          reader.destroy();
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it.each(['ready', 'tier', 'reshow', 'destroy'] as const)(
+      'does not wait for or accept a stale check after %s',
+      async (mode) => {
+        vi.useFakeTimers();
+        const pending = Promise.withResolvers<AssetStatus<OcrTier>>();
+        const inspect = vi.fn(() => pending.promise);
+        const { reader, recognize, root, renders } = scan(inspect, 3);
+        recognize.mockRejectedValueOnce(new PdfOcrModelMissingError('Need OCR'));
+        try {
+          reader.start();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(inspect).toHaveBeenCalledOnce();
+          expect(renders.count).toBe(4);
+          expect(root.querySelectorAll('.sakutto-ocr-download')).toHaveLength(3);
+          if (mode === 'ready') reader.updateOcrDownload(status('ready'));
+          if (mode === 'tier') reader.setOcrTier('high');
+          if (mode === 'reshow') {
+            reader.setVisible(false);
+            reader.setVisible(true);
+          }
+          if (mode === 'destroy') reader.destroy();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(recognize).toHaveBeenCalledTimes(mode === 'destroy' ? 1 : 4);
+          pending.resolve(status('absent'));
+          await vi.advanceTimersByTimeAsync(65_000);
+          expect(root.querySelectorAll('.sakutto-ocr-download')).toHaveLength(0);
+          expect(inspect).toHaveBeenCalledOnce();
+          expect(recognize).toHaveBeenCalledTimes(mode === 'destroy' ? 1 : 4);
+        } finally {
+          if (mode !== 'destroy') reader.destroy();
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it('bounds retries when the status and recognition disagree', async () => {
+      vi.useFakeTimers();
+      const inspect = vi.fn(async () => status('ready'));
+      const { reader, recognize, root } = scan(inspect, 3);
+      recognize.mockRejectedValue(new PdfOcrModelMissingError('Need OCR'));
+      try {
+        reader.start();
+        await vi.advanceTimersByTimeAsync(65_000);
+        expect(inspect).toHaveBeenCalledTimes(6);
+        expect(recognize.mock.calls.length).toBeLessThanOrEqual(7);
+        expect(root.querySelectorAll('.sakutto-ocr-download')).toHaveLength(3);
+      } finally {
+        reader.destroy();
+        vi.useRealTimers();
+      }
+    });
+
+    it('keeps download progress ahead of an outdated status check after a click', async () => {
+      vi.useFakeTimers();
+      const pending = Promise.withResolvers<AssetStatus<OcrTier>>();
+      const { reader, recognize, root, download } = scan(() => pending.promise, 3);
+      recognize.mockRejectedValueOnce(new PdfOcrModelMissingError('Need OCR'));
+      try {
+        reader.start();
+        await vi.advanceTimersByTimeAsync(0);
+        const button = root.querySelector<HTMLButtonElement>('.sakutto-ocr-download');
+        button?.click();
+        expect(download).toHaveBeenCalledOnce();
+        reader.updateOcrDownload(status('downloading'));
+        pending.resolve(status('absent'));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(button?.disabled).toBe(true);
+        expect(root.querySelector('.sakutto-ocr-progress')?.textContent).toBe('50%');
+      } finally {
+        reader.destroy();
+        vi.useRealTimers();
+      }
+    });
+
+    it('does not inspect a readable page or delay a native page behind missing scans', async () => {
+      vi.stubGlobal('IntersectionObserver', FakeIntersectionObserver);
+      vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+      ocrCanvas();
+      const root = document.createElement('div');
+      document.body.append(root);
+      const renders = { count: 0 };
+      const inspect = vi.fn(async () => status('absent'));
+      const recognize = vi.fn(async () => {
+        throw new PdfOcrModelMissingError('Need OCR');
+      });
+      const order: string[] = [];
+      const reader = new PdfReader(root, geometries(3), {
+        document: {
+          ...fakeDocument(renders),
+          getPage: async (n) => mixedScanPage(renders, n === 2),
+        },
+        engine: silentEngine,
+        labels,
+        targetLanguage: 'ja',
+        form: 'plain',
+        onProgress: ({ parsed }) => {
+          if (parsed) order.push(String(parsed));
+        },
+        ops: { transform: 1, paintImageXObject: 2 },
+        ocr: {
+          inspect: async () => {
+            order.push('inspect');
+            return inspect();
+          },
+          recognize,
+        },
+      });
+      try {
+        reader.start();
+        await vi.waitFor(() => expect(reader.parsedPages()).toEqual([0, 1, 2]));
+        expect(order.indexOf('1')).toBeLessThan(order.indexOf('inspect'));
+        expect(inspect).toHaveBeenCalledOnce();
+        expect(recognize).toHaveBeenCalledOnce();
+        for (const index of [0, 1, 2]) {
+          expect(pageHost(root, index).querySelector('.sakutto-page__text')?.textContent).toContain(
+            'Native prose outside the raster figure.',
+          );
+          expect(pageHost(root, index).dataset.ocrModelMissing).toBe(
+            index === 1 ? 'true' : undefined,
+          );
+        }
+      } finally {
+        reader.destroy();
+      }
+    });
   });
 
   it('re-queues a model-missing page after its retry budget runs out and OCR becomes ready', async () => {

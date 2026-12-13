@@ -1,7 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { browser } from 'wxt/browser';
-  import { ocrReadyToRetry } from '@/background/ocr-readiness';
   import { DEFAULT_MODEL_ID } from '@sakutto/models/catalog';
   import { encodeOcrImage } from '@/engine/ocr/codec';
   import { abortError } from '@sakutto/core/engine/errors';
@@ -28,6 +27,7 @@
     requestEngineWarm,
     requestModelDownload,
     requestOcrDownload,
+    requestOcrInspect,
     requestOcrRecognizeDetailed,
   } from '@/shared/messages';
   import { MAX_PDF_BYTES, PDF_ID_PARAM } from '@/shared/pdf';
@@ -335,6 +335,7 @@
       },
       ocr: {
         tier: ocrTier,
+        inspect: requestOcrInspect,
         recognize: async (image, signal) => {
           const tier = ocrTierOf(settings?.selectedOcrTier);
           const outcome = await requestOcrRecognizeDetailed(tier, encodeOcrImage(image), signal);
@@ -461,12 +462,7 @@
 
     const onMessage = (message: unknown) => {
       if (isOcrProgressMessage(message)) {
-        // Pages waiting on a bundle show the same progress the settings page does. `ready` is
-        // when a finished download first makes recognition possible; waiting only for `loaded`
-        // left pages that failed while the bundle was missing stuck untranslated whenever no
-        // recognition ran to warm the runtime afterwards.
         reader?.updateOcrDownload(message.status);
-        if (ocrReadyToRetry(message.status)) reader?.retryOcr();
         return;
       }
       if (!isModelProgressMessage(message)) return;
