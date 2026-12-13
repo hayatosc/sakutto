@@ -461,10 +461,14 @@ export class PdfReader {
       }
       const sourceNode = row.firstElementChild;
       const translatedNode = row.lastElementChild;
-      if (sourceNode) sourceNode.textContent = source;
-      if (translatedNode) translatedNode.textContent = translation;
-      row.dataset.state = item.failed ? 'failed' : translation.length > 0 ? 'translated' : 'kept';
-      row.dataset.role = item.role;
+      // A stream update in a different row must not detach text the reader has selected.
+      if (sourceNode && sourceNode.textContent !== source) sourceNode.textContent = source;
+      if (translatedNode && translatedNode.textContent !== translation) {
+        translatedNode.textContent = translation;
+      }
+      const state = item.failed ? 'failed' : translation.length > 0 ? 'translated' : 'kept';
+      if (row.dataset.state !== state) row.dataset.state = state;
+      if (row.dataset.role !== item.role) row.dataset.role = item.role;
     }
     for (const [key, row] of element.bilingualRows) {
       if (live.has(key)) continue;
