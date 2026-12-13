@@ -2031,10 +2031,12 @@ export class PdfReader {
     const pages: ExportPage[] = [];
     for (const geometry of this.geometries) {
       if (options.signal?.aborted) throw new DOMException('Export cancelled', 'AbortError');
-      // Bring the viewer's own canvas up to date as well as the high-resolution copy below.
-      await this.drawPage(geometry.index);
       const element = this.pageElements.get(geometry.index);
       if (!element) continue;
+      // Export renders its own bitmap. Don't repopulate off-screen viewer canvases that
+      // scrolling deliberately released, including the copies used in two-pane modes.
+      if (!element.drawn && this.pageNearViewport(element.host))
+        await this.drawPage(geometry.index);
 
       // Re-render the original at export resolution rather than stretching the on-screen
       // bitmap. Cover geometry is in viewer CSS pixels, so it is scaled by the same factor.
