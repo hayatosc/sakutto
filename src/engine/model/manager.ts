@@ -5,6 +5,7 @@ import {
 import { abortError } from '@sakutto/core/engine/errors';
 import type { BackendSelection } from '@sakutto/core/engine/in-browser/backend';
 import type { LlamaRuntime } from '../in-browser/runtime';
+import type { ModelStatus } from '@sakutto/models/status';
 import { DEFAULT_MODEL_ID, type ModelId } from '@sakutto/models/catalog';
 
 export {
@@ -27,6 +28,14 @@ interface RuntimeModelManagerOptions extends ModelManagerOptions {
 export class ModelManager extends ModelStoreManager {
   private loaded: LoadedModel | null = null;
   private loadChain: Promise<void> = Promise.resolve();
+  private generation = 0;
+  private readonly deletions = new Map<ModelId, Promise<void>>();
+  private beforeLoading: ModelStatus | null = null;
+  private readonly queued = new Set<{
+    id: ModelId;
+    selection: BackendSelection;
+    signal: AbortSignal | undefined;
+  }>();
   private readonly createRuntime: RuntimeModelManagerOptions['createRuntime'];
 
   constructor(options: RuntimeModelManagerOptions) {
@@ -43,17 +52,46 @@ export class ModelManager extends ModelStoreManager {
   }
 
   protected override unloadModel(): Promise<void> {
-    return this.unload();
+    // Storage removes one model, not unrelated work queued for another one.
+    return this.releaseLoaded();
+  }
+
+  override deleteModel(modelId: ModelId): Promise<void> {
+    // The store sees only a fully loaded model. Fence earlier opens and native loads too.
+    // New requests for this id must wait until the store has actually removed the file.
+    if (this.beforeLoading?.id === modelId) this.beforeLoading = null;
+    const previous = this.deletions.get(modelId) ?? Promise.resolve();
+    const removing = previous.then(() => super.deleteModel(modelId));
+    this.deletions.set(
+      modelId,
+      removing.catch(() => undefined),
+    );
+    return removing;
   }
 
   modelBlob(modelId: ModelId = DEFAULT_MODEL_ID): Promise<Blob> {
     return this.open(modelId);
   }
 
-  async unload(): Promise<void> {
+  unload(): Promise<void> {
+    // Invalidate requests already queued as well as the one in createRuntime. Do not
+    // wait on a native load to finish before acknowledging a release or model switch.
+    this.generation += 1;
+    this.cancelLoading();
+    return this.releaseLoaded();
+  }
+
+  private cancelLoading(): void {
+    const status = this.beforeLoading;
+    this.beforeLoading = null;
+    if (status) this.notify(status);
+  }
+
+  private async releaseLoaded(): Promise<void> {
     const current = this.loaded;
     this.loaded = null;
     if (!current) return;
+    const deletion = this.deletions.get(current.id);
 
     try {
       await current.runtime.dispose();
@@ -61,6 +99,12 @@ export class ModelManager extends ModelStoreManager {
       // A runtime that fails to dispose is already unusable.
     }
 
+    if (
+      deletion !== this.deletions.get(current.id) ||
+      this.loadedModel?.id === current.id ||
+      this.beforeLoading?.id === current.id
+    )
+      return;
     const entry = this.entry(current.id);
     this.notify({
       id: current.id,
@@ -76,21 +120,60 @@ export class ModelManager extends ModelStoreManager {
     selection: BackendSelection,
     options: { signal?: AbortSignal } = {},
   ): Promise<LoadedModel> {
+    const generation = this.generation;
+    const deletion = this.deletions.get(modelId);
+    const invalidated = (): boolean =>
+      generation !== this.generation || deletion !== this.deletions.get(modelId);
+    const request = { id: modelId, selection, signal: options.signal };
+    this.queued.add(request);
+    const cancelled = (): boolean => invalidated() || options.signal?.aborted === true;
     const run = async (): Promise<LoadedModel> => {
+      this.queued.delete(request);
+      if (deletion) await deletion;
+      if (cancelled()) throw abortError();
       if (this.loaded && this.matchesLoaded(this.loaded, modelId, selection)) return this.loaded;
-      if (options.signal?.aborted) throw abortError();
 
-      await this.unload();
+      await this.releaseLoaded();
+      if (cancelled()) throw abortError();
       const total = this.entry(modelId).size;
-      const blob = await this.open(modelId, {
-        ...options,
-        onOpen: ({ received }) =>
-          this.notify({ id: modelId, state: 'loading', received, total, progress: 1 }),
-      });
-      const runtime = await this.createRuntime(blob, selection);
+      let runtime: LlamaRuntime;
+      try {
+        const blob = await this.open(modelId, {
+          ...options,
+          onOpen: (status) => {
+            if (cancelled()) return;
+            this.beforeLoading = status;
+            this.notify({
+              id: modelId,
+              state: 'loading',
+              received: status.received,
+              total,
+              progress: 1,
+            });
+          },
+        });
+        if (cancelled()) throw abortError();
+        runtime = await this.createRuntime(blob, selection);
+      } catch (error) {
+        // A late GPU failure on a released model must not start another fallback load.
+        if (cancelled()) {
+          this.cancelLoading();
+          throw abortError();
+        }
+        this.beforeLoading = null;
+        throw error;
+      }
+
+      if (invalidated() || (options.signal?.aborted && !this.nextNeeds(modelId, selection))) {
+        this.cancelLoading();
+        await runtime.dispose().catch(() => undefined);
+        throw abortError();
+      }
+      this.beforeLoading = null;
       const loaded: LoadedModel = { id: modelId, runtime, selection };
       this.loaded = loaded;
       this.notify({ id: modelId, state: 'loaded', received: total, total, progress: 1 });
+      if (cancelled()) throw abortError();
       return loaded;
     };
 
@@ -102,8 +185,16 @@ export class ModelManager extends ModelStoreManager {
     return result;
   }
 
+  /** An overlapping warm-up and translation can share a finished load even if one cancels. */
+  private nextNeeds(modelId: ModelId, selection: BackendSelection): boolean {
+    for (const request of this.queued) {
+      if (!request.signal?.aborted) return this.matchesLoaded(request, modelId, selection);
+    }
+    return false;
+  }
+
   private matchesLoaded(
-    loaded: LoadedModel,
+    loaded: Pick<LoadedModel, 'id' | 'selection'>,
     modelId: ModelId,
     selection: BackendSelection,
   ): boolean {

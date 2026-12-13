@@ -7,7 +7,7 @@ import {
   ModelManager,
 } from '@/engine/model/manager';
 import { sha256Hex, type HashOptions } from '@sakutto/core/engine/model/sha256';
-import type { ModelId } from '@sakutto/models/catalog';
+import { HIGH_QUALITY_MODEL_ID, type ModelId } from '@sakutto/models/catalog';
 import type { BackendSelection } from '@sakutto/core/engine/in-browser/backend';
 import type { ModelStatus } from '@/shared/engine-status';
 import { bytesOf, FakeRuntime, MemoryFileStore, entryRecord, makeEntry } from './support/fakes';
@@ -449,6 +449,126 @@ describe('ModelManager', () => {
     expect(createRuntime).toHaveBeenCalledTimes(2);
   });
 
+  it.each(['unload', 'abort', 'both'])('discards a late runtime after %s', async (cancel) => {
+    const store = new MemoryFileStore();
+    await seedVerified(store);
+    const starting = deferred<void>();
+    const created = deferred<FakeRuntime>();
+    const stale = new FakeRuntime(() => 'old');
+    const statuses: string[] = [];
+    const manager = new ModelManager({
+      store,
+      entries: entryRecord(ENTRY),
+      createRuntime: async () => {
+        starting.resolve();
+        return created.promise;
+      },
+      onStatus: (status) => statuses.push(status.state),
+    });
+    const controller = new AbortController();
+    const pending = manager.ensureLoaded(ENTRY.id, SELECTION, { signal: controller.signal });
+    await starting.promise;
+    if (cancel !== 'unload') controller.abort();
+    if (cancel !== 'abort') await manager.unload();
+    created.resolve(stale);
+
+    await expect(pending).rejects.toMatchObject({ code: 'aborted' });
+    expect(stale.disposed).toBe(true);
+    expect(statuses).toEqual(['loading', 'ready']);
+    expect(manager.loadedModel).toBeNull();
+    expect(await manager.status(ENTRY.id)).toMatchObject({ state: 'ready' });
+  });
+
+  it('invalidates queued work but not a new selection requested after unload', async () => {
+    const { manager, createRuntime } = await downloadedManager();
+    const created = deferred<FakeRuntime>();
+    const stale = new FakeRuntime(() => 'old');
+    const dispose = vi.spyOn(stale, 'dispose').mockRejectedValueOnce(new Error('worker gone'));
+    createRuntime.mockReturnValueOnce(created.promise);
+    const current = manager.ensureLoaded(ENTRY.id, SELECTION);
+    await flushTasks();
+    expect(createRuntime).toHaveBeenCalledOnce();
+    const queued = manager.ensureLoaded(ENTRY.id, SELECTION);
+    await manager.unload();
+
+    const next = { ...SELECTION, nThreads: 4 };
+    const retry = manager.ensureLoaded(ENTRY.id, next);
+    created.resolve(stale);
+    await expect(current).rejects.toMatchObject({ code: 'aborted' });
+    await expect(queued).rejects.toMatchObject({ code: 'aborted' });
+    const fresh = await retry;
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(manager.loadedModel).toBe(fresh);
+    expect(fresh.selection).toBe(next);
+    expect(fresh.runtime).not.toBe(stale);
+    expect(createRuntime).toHaveBeenCalledTimes(2);
+  });
+
+  it('treats a late factory error as cancellation and lets a retry load', async () => {
+    const { manager, createRuntime } = await downloadedManager();
+    const created = deferred<FakeRuntime>();
+    createRuntime.mockReturnValueOnce(created.promise);
+    const first = manager.ensureLoaded(ENTRY.id, SELECTION);
+    await flushTasks();
+    expect(createRuntime).toHaveBeenCalledOnce();
+    await manager.unload();
+    created.reject(new Error('GPU timeout'));
+    await expect(first).rejects.toMatchObject({ code: 'aborted' });
+    await expect(manager.ensureLoaded(ENTRY.id, SELECTION)).resolves.toBeDefined();
+    expect(createRuntime).toHaveBeenCalledTimes(2);
+  });
+
+  it('skips runtime creation when unloaded during the file read', async () => {
+    const { manager, createRuntime } = await downloadedManager();
+    const opened = deferred<Blob>();
+    vi.spyOn(manager, 'open').mockReturnValueOnce(opened.promise);
+    const first = manager.ensureLoaded(ENTRY.id, SELECTION);
+    await flushTasks();
+    await manager.unload();
+    opened.resolve(new Blob());
+    await expect(first).rejects.toMatchObject({ code: 'aborted' });
+    expect(createRuntime).not.toHaveBeenCalled();
+  });
+
+  it('keeps an in-flight runtime for another caller with the same settings', async () => {
+    const { manager, createRuntime } = await downloadedManager();
+    const created = deferred<FakeRuntime>();
+    createRuntime.mockReturnValueOnce(created.promise);
+    const controller = new AbortController();
+    const first = manager.ensureLoaded(ENTRY.id, SELECTION, { signal: controller.signal });
+    await flushTasks();
+    expect(createRuntime).toHaveBeenCalledOnce();
+    const second = manager.ensureLoaded(ENTRY.id, { ...SELECTION });
+    controller.abort();
+    const runtime = new FakeRuntime(() => 'new');
+    created.resolve(runtime);
+    await expect(first).rejects.toMatchObject({ code: 'aborted' });
+    expect((await second).runtime).toBe(runtime);
+    expect(runtime.disposed).toBe(false);
+    expect(createRuntime).toHaveBeenCalledOnce();
+  });
+
+  it('does not replace a newer loaded status when an earlier disposal finishes', async () => {
+    const store = new MemoryFileStore();
+    await seedVerified(store);
+    const statuses: string[] = [];
+    const manager = new ModelManager({
+      store,
+      entries: entryRecord(ENTRY),
+      createRuntime: async () => new FakeRuntime(() => 'hello'),
+      onStatus: (status) => statuses.push(status.state),
+    });
+    const first = await manager.ensureLoaded(ENTRY.id, SELECTION);
+    const windingDown = deferred<void>();
+    vi.spyOn(first.runtime, 'dispose').mockReturnValueOnce(windingDown.promise);
+    const unloading = manager.unload();
+    const second = await manager.ensureLoaded(ENTRY.id, SELECTION);
+    windingDown.resolve();
+    await unloading;
+    expect(manager.loadedModel).toBe(second);
+    expect(statuses.at(-1)).toBe('loaded');
+  });
+
   it('rejects a load without a downloaded model', async () => {
     const store = new MemoryFileStore();
     const { manager } = createManager(store);
@@ -482,6 +602,77 @@ describe('ModelManager', () => {
 
     await expect(manager.ensureLoaded(ENTRY.id, SELECTION)).resolves.toBeDefined();
     expect(createRuntime).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([true, false])(
+    'keeps a deleted model absent after a late load (abort: %s)',
+    async (abort) => {
+      const store = new MemoryFileStore();
+      await seedVerified(store);
+      const created = deferred<FakeRuntime>();
+      const started = deferred<void>();
+      const statuses: string[] = [];
+      const manager = new ModelManager({
+        store,
+        entries: entryRecord(ENTRY),
+        createRuntime: async () => {
+          started.resolve();
+          return created.promise;
+        },
+        onStatus: (status) => statuses.push(status.state),
+      });
+      const controller = new AbortController();
+      const load = manager.ensureLoaded(ENTRY.id, SELECTION, { signal: controller.signal });
+      await started.promise;
+      await manager.deleteModel(ENTRY.id);
+      if (abort) controller.abort();
+      const stale = new FakeRuntime(() => 'old');
+      created.resolve(stale);
+      await expect(load).rejects.toMatchObject({ code: 'aborted' });
+      expect(statuses).toEqual(['loading', 'absent']);
+      expect(stale.disposed).toBe(true);
+      expect(manager.loadedModel).toBeNull();
+      expect(await manager.status(ENTRY.id)).toMatchObject({ state: 'absent' });
+    },
+  );
+
+  it('does not cancel the other model or re-open a file while it is being deleted', async () => {
+    const store = new MemoryFileStore();
+    await seedVerified(store);
+    const manager = new ModelManager({
+      store,
+      entries: {
+        ...entryRecord(ENTRY),
+        [HIGH_QUALITY_MODEL_ID]: makeEntry({ id: HIGH_QUALITY_MODEL_ID }),
+      },
+      createRuntime: async () => new FakeRuntime(() => 'new'),
+    });
+    const removing = deferred<void>();
+    const remove = store.removeDirectory.bind(store);
+    vi.spyOn(store, 'removeDirectory').mockImplementationOnce(async (path) => {
+      await removing.promise;
+      await remove(path);
+    });
+    const other = manager.deleteModel(HIGH_QUALITY_MODEL_ID);
+    const live = await manager.ensureLoaded(ENTRY.id, SELECTION);
+    expect(live.id).toBe(ENTRY.id);
+    removing.resolve();
+    await other;
+    expect(manager.loadedModel).toBe(live);
+
+    const pending = deferred<void>();
+    vi.spyOn(store, 'removeDirectory').mockImplementationOnce(async (path) => {
+      await pending.promise;
+      await remove(path);
+    });
+    const deleting = manager.deleteModel(ENTRY.id);
+    await flushTasks();
+    const next = manager.ensureLoaded(ENTRY.id, SELECTION);
+    await flushTasks();
+    pending.resolve();
+    await deleting;
+    await expect(next).rejects.toMatchObject({ code: 'model-missing' });
+    expect(manager.loadedModel).toBeNull();
   });
 
   it('deletes every file and unloads a loaded runtime', async () => {
