@@ -4026,6 +4026,7 @@ export class PageSession {
       !this.initialScanComplete || this.scanTimer !== null || this.pendingScans > 0;
     const finished = view.pending === 0 && !scanPending;
     if (finished && this.isIdle()) this.idlePublished = true;
+    else if (!finished) this.idlePublished = false;
     // The final payload must be complete before the translated marker becomes visible to
     // a bench or an e2e reader. Intermediate snapshots stay on the coalesced path above.
     if (finished) this.writePerf(true);

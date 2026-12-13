@@ -1719,6 +1719,34 @@ describe('page session', () => {
     }
   });
 
+  it('republishes the final state after a no-op scan that was visible as pending', async () => {
+    document.documentElement.lang = 'en';
+    document.body.innerHTML = '<p>Readable sentence</p>';
+    const session = new PageSession(document, {
+      engine: immediate((text) => `訳:${text}`),
+      labels,
+      preferences: preferences(),
+      scheduleFrame: (callback) => callback(),
+      debounceMs: 100,
+    });
+    sessions.push(session);
+
+    await session.translate();
+    await session.whenIdle();
+    expect(document.documentElement.dataset.sakuttoState).toBe('translated');
+
+    const scheduler = session as unknown as { scanTimer: unknown };
+    document.body.appendChild(document.createElement('span'));
+    await vi.waitFor(() => expect(scheduler.scanTimer).not.toBeNull());
+    session.setPreferences({ ...preferences(), showPageBar: false });
+    expect(document.documentElement.dataset.sakuttoState).toBe('translating');
+
+    await vi.waitFor(() => {
+      expect(document.documentElement.dataset.sakuttoState).toBe('translated');
+    });
+    await session.whenIdle();
+  });
+
   it('tells the reveal which translations are the last of the page', async () => {
     document.documentElement.lang = 'en';
     const long = 'The harbour office logs every crossing and publishes the delays each month. ';
