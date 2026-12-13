@@ -1484,6 +1484,62 @@ describe('PdfReader viewport observer', () => {
     reader.destroy();
   });
 
+  it.each(['overlay', 'compare', 'bilingual'])(
+    'exports every page without warming off-screen %s viewer canvases',
+    async (mode) => {
+      vi.stubGlobal('IntersectionObserver', FakeIntersectionObserver);
+      vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+      vi.stubGlobal('innerHeight', 400);
+      const bounds = vi
+        .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+        .mockImplementation(function (this: HTMLElement) {
+          return viewportRect(this.dataset.page === '0' ? 20 : 3000);
+        });
+      const context = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+        setTransform: () => undefined,
+        fillRect: () => undefined,
+        drawImage: () => undefined,
+        save: () => undefined,
+        beginPath: () => undefined,
+        rect: () => undefined,
+        clip: () => undefined,
+        restore: () => undefined,
+      } as unknown as CanvasRenderingContext2D);
+      const encode = vi
+        .spyOn(HTMLCanvasElement.prototype, 'toDataURL')
+        .mockReturnValue('data:image/png;base64,AQ==');
+      const root = document.createElement('div');
+      document.body.append(root);
+      const renders = { count: 0 };
+      const reader = new PdfReader(root, geometries(6), {
+        document: fakeDocument(renders, 6),
+        engine: silentEngine,
+        labels,
+        targetLanguage: 'ja',
+        form: 'plain',
+        onProgress: () => undefined,
+      });
+      try {
+        if (mode === 'compare') reader.setCompare(true);
+        if (mode === 'bilingual') reader.setBilingual(true);
+        await reader.prepareExport({ timeoutMs: 2000 });
+        const before = renders.count;
+        const pages = await reader.exportRasterPages();
+        expect(pages.map((page) => page.index)).toEqual([0, 1, 2, 3, 4, 5]);
+        // One high-resolution render per page. A second, viewer-sized render would stay
+        // allocated even after the download and would prevent this later lazy draw.
+        expect(renders.count - before).toBe(6);
+        intersect(pageHost(root, 5));
+        await vi.waitFor(() => expect(renders.count - before).toBe(7));
+      } finally {
+        reader.destroy();
+        encode.mockRestore();
+        context.mockRestore();
+        bounds.mockRestore();
+      }
+    },
+  );
+
   it('toggles a side-by-side original and translated layout', () => {
     vi.stubGlobal('IntersectionObserver', FakeIntersectionObserver);
     vi.stubGlobal('ResizeObserver', FakeResizeObserver);
