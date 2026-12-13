@@ -6,6 +6,7 @@ import { REVEAL_STREAM_AFTER_MS } from '@/dom/reveal';
 import { buildSegment } from '@/dom/segment';
 import { applyTranslation, paintPlain, restoreSegment, showBilingual } from '@/dom/render';
 import {
+  PageOverlay,
   POPUP_TEXT_SCALE_VAR,
   popupCardMetrics,
   SELECTION_ICON_PX,
@@ -1669,6 +1670,7 @@ describe('page session', () => {
         descriptor.set?.call(this, value);
       },
     });
+    const showBar = vi.spyOn(PageOverlay.prototype, 'showBar');
     const session = start(
       document,
       immediate((text) => `訳 ${text}`),
@@ -1677,7 +1679,15 @@ describe('page session', () => {
     try {
       await session.translate();
       await session.whenIdle();
+      const perfWritesAtIdle = perfWrites;
+      const barWritesAtIdle = showBar.mock.calls.length;
+      const scheduler = session as unknown as { reprioritize(): void };
+      scheduler.reprioritize();
+      scheduler.reprioritize();
+      expect(perfWrites).toBe(perfWritesAtIdle);
+      expect(showBar.mock.calls.length).toBe(barWritesAtIdle);
     } finally {
+      showBar.mockRestore();
       Object.defineProperty(Node.prototype, 'textContent', descriptor);
     }
 

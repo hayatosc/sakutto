@@ -535,6 +535,7 @@ export class PageSession {
   private active = false;
   private paused = false;
   private pendingScans = 0;
+  private initialScanComplete = false;
   private scanChain: Promise<void> = Promise.resolve();
   private running = 0;
   private nextId = 0;
@@ -630,6 +631,9 @@ export class PageSession {
   private perf: HTMLElement | null = null;
   private statePublishAt = 0;
   private statePublishTimer: ReturnType<typeof setTimeout> | null = null;
+  private progressDirty = true;
+  private idlePublished = false;
+  private perfDirty = false;
   private perfWriteAt = 0;
   private perfWriteTimer: ReturnType<typeof setTimeout> | null = null;
   /**
@@ -688,6 +692,7 @@ export class PageSession {
         (this.doc.defaultView ?? globalThis).setTimeout(callback, ms);
       },
       settled: () => {
+        this.noteProgressDirty();
         if (this.active) this.publishState('progress');
         if (this.revealChanging > 0) {
           this.revealSettled = true;
@@ -1004,6 +1009,7 @@ export class PageSession {
     this.folderPermissionFault = false;
     this.modelMissingFault = false;
     this.navigating = false;
+    this.initialScanComplete = false;
     this.sweepLegacyNotes();
     this.startedAt = performance.now();
     this.firstTextAt = null;
@@ -1018,6 +1024,8 @@ export class PageSession {
     this.work = { batches: 0, pieces: 0, engineMs: 0 };
     this.statePublishAt = 0;
     this.perfWriteAt = 0;
+    this.noteProgressDirty();
+    this.markPerfDirty();
     // Create the hook now rather than at the first completion: the first request, token and
     // DOM write all happen long before a block finishes on a slow engine, and the bench
     // reads this element to break the first-visible time down.
@@ -1433,6 +1441,7 @@ export class PageSession {
     );
     return run.finally(() => {
       this.pendingScans -= 1;
+      if (this.pendingScans === 0) this.initialScanComplete = true;
       this.resolveIdle();
     });
   }
@@ -1582,6 +1591,7 @@ export class PageSession {
     };
 
     this.live.set(item.id, item);
+    this.markPerfDirty();
     this.liveByBlock.set(block, item);
     this.observeBlock(block);
     this.enqueue(item);
@@ -1728,6 +1738,7 @@ export class PageSession {
   }
 
   private enqueue(item: Live, force = false): void {
+    this.noteProgressDirty();
     if (this.modelMissingFault) return;
     if (item.state === 'running') return;
     if (item.state === 'queued') {
@@ -2021,6 +2032,7 @@ export class PageSession {
   }
 
   private beginBatch(batch: Live[], priority: number): void {
+    this.noteProgressDirty();
     const owners = [...batch];
     const items = [...batch];
     const mirrors = new Map<Live, Set<Live>>();
@@ -2347,6 +2359,7 @@ export class PageSession {
       return;
     }
 
+    this.markPerfDirty();
     this.work.batches += 1;
     this.work.pieces += requests.length;
     const engineStarted = performance.now();
@@ -2389,6 +2402,7 @@ export class PageSession {
       }
     } finally {
       this.work.engineMs += Math.round(performance.now() - engineStarted);
+      this.markPerfDirty();
       // The last `complete()` of this batch already ran inside the loop above, before this
       // time was added, so the payload has to be rewritten once the batch's cost is known.
       this.writePerf();
@@ -2484,7 +2498,10 @@ export class PageSession {
       }
       item.firstPieceAt ??= performance.now();
       if (chunk.textDelta.length > 0) {
-        item.traceTokenAt ??= performance.now();
+        if (item.traceTokenAt === undefined) {
+          item.traceTokenAt = performance.now();
+          this.markPerfDirty();
+        }
         if (this.firstTokenAt === null) {
           this.firstTokenAt = performance.now();
           this.writePerf(true);
@@ -2704,6 +2721,7 @@ export class PageSession {
     // Whatever was or was not painted, the block is no longer filling in.
     if (item.model) this.revealer.release(item.model.block);
     this.noteTiming(item);
+    this.noteProgressDirty();
     this.publishState('progress');
   }
 
@@ -3385,11 +3403,15 @@ export class PageSession {
         return;
       }
     }
+    const writeAt = performance.now();
+    if (item.traceWriteAt === undefined) {
+      item.traceWriteAt = writeAt;
+      this.markPerfDirty();
+    }
     if (item.role === 'page' && this.firstDomWriteAt === null) {
-      this.firstDomWriteAt = performance.now();
+      this.firstDomWriteAt = writeAt;
       this.writePerf(true);
     }
-    item.traceWriteAt ??= performance.now();
     // Every write replaces the whole text of the block, sentences of an abandoned attempt too.
     delete item.abandonedShown;
     this.editDom(() => {
@@ -3664,6 +3686,8 @@ export class PageSession {
   }
 
   private forgetLive(item: Live, restore: boolean): void {
+    this.noteProgressDirty();
+    this.markPerfDirty();
     this.removeCoalescedItem(item);
     this.changingReveal(() => {
       if (item.model) {
@@ -3762,9 +3786,11 @@ export class PageSession {
     if (last && last.segments === segments && now - last.atMs < 200) {
       last.tokens = tokens;
       last.atMs = now;
+      this.markPerfDirty();
       return;
     }
     this.throughputSamples.push({ atMs: now, tokens, segments });
+    this.markPerfDirty();
     const cutoff = now - RATE_HOLD_MS * 2;
     while (this.throughputSamples.length > 2 && (this.throughputSamples[0]?.atMs ?? 0) < cutoff) {
       this.throughputSamples.shift();
@@ -3813,6 +3839,7 @@ export class PageSession {
     const now = performance.now();
     if (now - this.lastRateAt < 500) return;
     this.lastRateAt = now;
+    this.noteProgressDirty();
     this.publishState('progress');
   }
 
@@ -3822,12 +3849,14 @@ export class PageSession {
       (item?.translation || item?.partText.some((part) => part.length > 0))
     ) {
       this.firstTextAt = performance.now();
+      this.markPerfDirty();
     }
     if (!item?.translation) return;
     this.samples.push({
       id: item.id,
       ms: Math.round(performance.now() - this.startedAt),
     });
+    this.markPerfDirty();
     this.ensurePerf();
     this.writePerf();
   }
@@ -3851,7 +3880,7 @@ export class PageSession {
    * relative to `startedAt` and add up to the time to the first painted word.
    */
   private writePerf(force = false): void {
-    if (!this.perf) return;
+    if (!this.perf || !this.perfDirty) return;
     if (!force) {
       const now = performance.now();
       const wait = this.perfWriteAt + PERF_WRITE_MS - now;
@@ -3904,6 +3933,7 @@ export class PageSession {
       engineMs: this.work.engineMs,
       blocks: this.blockTrace(),
     });
+    this.perfDirty = false;
   }
 
   /**
@@ -3942,8 +3972,18 @@ export class PageSession {
     });
   }
 
+  private markPerfDirty(): void {
+    this.perfDirty = true;
+  }
+
+  private noteProgressDirty(): void {
+    this.progressDirty = true;
+    this.idlePublished = false;
+  }
+
   private publishState(mode: 'now' | 'progress' = 'now'): void {
     if (this.disposed) return;
+    if (mode === 'progress' && !this.progressDirty) return;
     if (mode === 'progress') {
       const now = performance.now();
       const wait = this.statePublishAt + STATE_PUBLISH_MS - now;
@@ -3975,12 +4015,17 @@ export class PageSession {
       delete root.dataset.sakuttoState;
       delete root.dataset.sakuttoProgress;
       this.overlay.hideBar();
+      this.progressDirty = false;
       return;
     }
     const view = this.state();
+    this.progressDirty = false;
     // `translated` is what the popup and the e2e suite read, so it may only appear when
     // the page really is translated. Leftover source prose keeps the page `partial`.
-    const finished = view.pending === 0;
+    const scanPending =
+      !this.initialScanComplete || this.scanTimer !== null || this.pendingScans > 0;
+    const finished = view.pending === 0 && !scanPending;
+    if (finished && this.isIdle()) this.idlePublished = true;
     // The final payload must be complete before the translated marker becomes visible to
     // a bench or an e2e reader. Intermediate snapshots stay on the coalesced path above.
     if (finished) this.writePerf(true);
@@ -4715,7 +4760,12 @@ export class PageSession {
     if (!this.isIdle()) return;
     // Idle is the final state transition. Publish it outside the progress throttle so
     // waiters and DOM readers never observe completion before its final progress marker.
-    if (this.active) this.publishState();
+    // Once that idle snapshot is out, visibility reprioritization alone must not publish
+    // (and serialize the final trace) again.
+    if (this.active && (this.progressDirty || !this.idlePublished)) {
+      this.publishState();
+      this.idlePublished = true;
+    }
     const waiters = this.idleWaiters.splice(0);
     for (const resolve of waiters) resolve();
   }
