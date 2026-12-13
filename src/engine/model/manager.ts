@@ -25,18 +25,24 @@ interface RuntimeModelManagerOptions extends ModelManagerOptions {
   createRuntime: (blob: Blob, selection: BackendSelection) => Promise<LlamaRuntime>;
 }
 
+interface ModelDeletion {
+  pending: Promise<void> | null;
+  // Only the head of loadChain can be waiting on a deletion.
+  wake: (() => void) | null;
+}
+
 export class ModelManager extends ModelStoreManager {
   // Capture the store generation at publication, not at disposal: deletion may already
   // have begun by the time another caller initiates release.
-  private loaded: { model: LoadedModel; deletion: Promise<void> | undefined } | null = null;
+  private loaded: { model: LoadedModel; deletion: ModelDeletion | undefined } | null = null;
   private loadChain: Promise<void> = Promise.resolve();
   private generation = 0;
-  private readonly deletions = new Map<ModelId, Promise<void>>();
+  private readonly deletions = new Map<ModelId, ModelDeletion>();
   private beforeLoading: ModelStatus | null = null;
   private readonly queued = new Set<{
     id: ModelId;
     selection: BackendSelection;
-    signal: AbortSignal | undefined;
+    cancelled: () => boolean;
   }>();
   private readonly createRuntime: RuntimeModelManagerOptions['createRuntime'];
 
@@ -62,12 +68,24 @@ export class ModelManager extends ModelStoreManager {
     // The store sees only a fully loaded model. Fence earlier opens and native loads too.
     // New requests for this id must wait until the store has actually removed the file.
     if (this.beforeLoading?.id === modelId) this.beforeLoading = null;
-    const previous = this.deletions.get(modelId) ?? Promise.resolve();
-    const removing = previous.then(() => super.deleteModel(modelId));
-    this.deletions.set(
-      modelId,
-      removing.catch(() => undefined),
-    );
+    const previous = this.deletions.get(modelId);
+    previous?.wake?.();
+    const deletion: ModelDeletion = { pending: null, wake: null };
+    this.deletions.set(modelId, deletion);
+
+    // Start the first removal in the calling turn, before a folder refresh can swap stores.
+    // A second removal queued against the old store must not target its replacement.
+    const store = this.primaryStore;
+    const remove = (): Promise<void> => {
+      if (store !== this.primaryStore) throw abortError();
+      return super.deleteModel(modelId);
+    };
+    const removing = previous?.pending ? previous.pending.then(remove) : remove();
+    const finish = (): void => {
+      deletion.pending = null;
+      deletion.wake?.();
+    };
+    deletion.pending = removing.then(finish, finish);
     return removing;
   }
 
@@ -79,6 +97,7 @@ export class ModelManager extends ModelStoreManager {
     // Invalidate requests already queued as well as the one in createRuntime. Do not
     // wait on a native load to finish before acknowledging a release or model switch.
     this.generation += 1;
+    for (const deletion of this.deletions.values()) deletion.wake?.();
     this.cancelLoading();
     return this.releaseLoaded();
   }
@@ -125,13 +144,25 @@ export class ModelManager extends ModelStoreManager {
     const deletion = this.deletions.get(modelId);
     const invalidated = (): boolean =>
       generation !== this.generation || deletion !== this.deletions.get(modelId);
-    const request = { id: modelId, selection, signal: options.signal };
-    this.queued.add(request);
     const cancelled = (): boolean => invalidated() || options.signal?.aborted === true;
+    const request = { id: modelId, selection, cancelled };
+    this.queued.add(request);
     const run = async (): Promise<LoadedModel> => {
       this.queued.delete(request);
-      if (deletion) await deletion;
       if (cancelled()) throw abortError();
+      if (deletion?.pending) {
+        // A cancelled wait must not hold the global load queue behind slow folder I/O.
+        await new Promise<void>((resolve) => {
+          const wake = (): void => {
+            options.signal?.removeEventListener('abort', wake);
+            deletion.wake = null;
+            resolve();
+          };
+          deletion.wake = wake;
+          options.signal?.addEventListener('abort', wake, { once: true });
+        });
+        if (cancelled()) throw abortError();
+      }
       const current = this.loadedModel;
       if (current && this.matchesLoaded(current, modelId, selection)) return current;
 
@@ -190,7 +221,7 @@ export class ModelManager extends ModelStoreManager {
   /** An overlapping warm-up and translation can share a finished load even if one cancels. */
   private nextNeeds(modelId: ModelId, selection: BackendSelection): boolean {
     for (const request of this.queued) {
-      if (!request.signal?.aborted) return this.matchesLoaded(request, modelId, selection);
+      if (!request.cancelled()) return this.matchesLoaded(request, modelId, selection);
     }
     return false;
   }

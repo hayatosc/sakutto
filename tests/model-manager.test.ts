@@ -79,6 +79,21 @@ async function downloadedManager(): Promise<{
   return { manager, store, createRuntime };
 }
 
+async function managerWithSecondModel() {
+  const store = new MemoryFileStore();
+  await seedVerified(store);
+  const createRuntime = vi.fn(async () => new FakeRuntime(() => 'new'));
+  const manager = new ModelManager({
+    store,
+    entries: {
+      ...entryRecord(ENTRY),
+      [HIGH_QUALITY_MODEL_ID]: makeEntry({ id: HIGH_QUALITY_MODEL_ID }),
+    },
+    createRuntime,
+  });
+  return { manager, store, createRuntime };
+}
+
 describe('ModelManager', () => {
   it('reports an absent model, then ready after a verified download', async () => {
     const store = new MemoryFileStore();
@@ -697,6 +712,77 @@ describe('ModelManager', () => {
     await deleting;
     await expect(next).rejects.toMatchObject({ code: 'model-missing' });
     expect(manager.loadedModel).toBeNull();
+  });
+
+  it('does not redirect a deletion into a replacement folder', async () => {
+    const { manager, store } = await downloadedManager();
+    const replacement = new MemoryFileStore();
+    await seedVerified(replacement);
+    const deleting = manager.deleteModel(ENTRY.id);
+    manager.setStores(replacement);
+    await deleting;
+    expect(await manager.primaryReady(ENTRY.id)).toBe(true);
+    expect(store.files.has(`models/${ENTRY.id}/model.gguf`)).toBe(false);
+  });
+
+  it('aborts a queued second deletion when the target store changed', async () => {
+    const { manager, store } = await downloadedManager();
+    const replacement = new MemoryFileStore();
+    await seedVerified(replacement);
+    const blocked = deferred<void>();
+    const remove = store.removeDirectory.bind(store);
+    vi.spyOn(store, 'removeDirectory').mockImplementationOnce(async (path) => {
+      await blocked.promise;
+      await remove(path);
+    });
+    const first = manager.deleteModel(ENTRY.id);
+    const second = manager.deleteModel(ENTRY.id);
+    manager.setStores(replacement);
+    blocked.resolve();
+    await first;
+    await expect(second).rejects.toMatchObject({ code: 'aborted' });
+    expect(await manager.primaryReady(ENTRY.id)).toBe(true);
+  });
+
+  it.each(['abort', 'unload'])('unblocks the next model on %s during deletion', async (action) => {
+    const { manager, store, createRuntime } = await managerWithSecondModel();
+    const blocked = deferred<void>();
+    vi.spyOn(store, 'removeDirectory').mockReturnValueOnce(blocked.promise);
+    const deleting = manager.deleteModel(HIGH_QUALITY_MODEL_ID);
+    const controller = new AbortController();
+    const waiting = manager.ensureLoaded(HIGH_QUALITY_MODEL_ID, SELECTION, {
+      signal: controller.signal,
+    });
+    const cancelled = expect(waiting).rejects.toMatchObject({ code: 'aborted' });
+    await flushTasks();
+    if (action === 'abort') controller.abort();
+    else await manager.unload();
+    const next = manager.ensureLoaded(ENTRY.id, SELECTION);
+    await flushTasks();
+    const activeBeforeRemoval = manager.loadedModel;
+    blocked.resolve();
+    await Promise.all([deleting, cancelled]);
+    expect(activeBeforeRemoval).toBe(await next);
+    expect(createRuntime).toHaveBeenCalledOnce();
+  });
+
+  it('shares a completed load past a queued request invalidated by deletion', async () => {
+    const { manager, createRuntime } = await managerWithSecondModel();
+    const loading = deferred<FakeRuntime>();
+    createRuntime.mockReturnValueOnce(loading.promise);
+    const controller = new AbortController();
+    const first = manager.ensureLoaded(ENTRY.id, SELECTION, { signal: controller.signal });
+    await flushTasks();
+    const stale = manager.ensureLoaded(HIGH_QUALITY_MODEL_ID, SELECTION);
+    const next = manager.ensureLoaded(ENTRY.id, SELECTION);
+    await manager.deleteModel(HIGH_QUALITY_MODEL_ID);
+    controller.abort();
+    const runtime = new FakeRuntime(() => 'new');
+    loading.resolve(runtime);
+    await expect(first).rejects.toMatchObject({ code: 'aborted' });
+    await expect(stale).rejects.toMatchObject({ code: 'aborted' });
+    expect((await next).runtime).toBe(runtime);
+    expect(createRuntime).toHaveBeenCalledOnce();
   });
 
   it('deletes every file and unloads a loaded runtime', async () => {
