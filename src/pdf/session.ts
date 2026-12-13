@@ -293,6 +293,11 @@ export const PDF_READER_GPU_PAGE_LOOKAHEAD = 2;
 /** Streaming layouts are coalesced to about two frames; final chunks still fit synchronously. */
 const PDF_STREAM_LAYOUT_MS = 32;
 
+/** Later pages join only when the visible page is down to this many running blocks. */
+const PDF_GATE_TAIL_RUNNING = 2;
+/** Lookahead jobs in flight at once, so their prompts cannot crowd out the visible tail. */
+const PDF_LOOKAHEAD_MAX_RUNNING = 4;
+
 /** How many times a prose block is retried before the page gives up on it. */
 const MAX_PDF_ATTEMPTS = 2;
 
@@ -352,6 +357,8 @@ export class PdfSession {
   private readonly pages = new Map<number, BlockState[]>();
   /** Unsettled blocks on each page, so scheduling does not rescan the document per pump. */
   private readonly openBlocks = new Map<number, number>();
+  private readonly queuedBlocks = new Map<number, number>();
+  private readonly runningBlocks = new Map<number, number>();
   /** Blocks per page that the reader leaves in the page's own typesetting. */
   private readonly skipped = new Map<number, readonly LayoutBlock[]>();
   /** Page height in points, used as the floor a last paragraph must not grow past. */
@@ -409,17 +416,32 @@ export class PdfSession {
     return state === 'idle' || state === 'queued' || state === 'running';
   }
 
-  /** Moves queue state while keeping the per-page scheduling count exact. */
+  private static adjustCount(map: Map<number, number>, page: number, delta: number): void {
+    const next = (map.get(page) ?? 0) + delta;
+    if (next > 0) map.set(page, next);
+    else map.delete(page);
+  }
+
+  private static countOf(map: ReadonlyMap<number, number>, page: number): number {
+    return map.get(page) ?? 0;
+  }
+
+  /** Moves queue state while keeping the per-page scheduling counts exact. */
   private transitionState(state: BlockState, page: number, next: BlockState['state']): void {
-    const before = PdfSession.blocksScheduling(state.state);
+    const previous = state.state;
+    const before = PdfSession.blocksScheduling(previous);
     state.state = next;
     const after = PdfSession.blocksScheduling(next);
-    if (before === after) return;
     // A replaced page's old in-flight jobs may still finish. They were removed from the
-    // scheduling count with that layout, so their late transition must not move the new one.
+    // scheduling counts with that layout, so their late transition must not move the new one.
     if (this.pages.get(page)?.includes(state) !== true) return;
-    const current = this.openBlocks.get(page) ?? 0;
-    this.openBlocks.set(page, Math.max(0, current + (after ? 1 : -1)));
+    if (before !== after) {
+      PdfSession.adjustCount(this.openBlocks, page, after ? 1 : -1);
+    }
+    if (previous === 'queued') PdfSession.adjustCount(this.queuedBlocks, page, -1);
+    if (next === 'queued') PdfSession.adjustCount(this.queuedBlocks, page, 1);
+    if (previous === 'running') PdfSession.adjustCount(this.runningBlocks, page, -1);
+    if (next === 'running') PdfSession.adjustCount(this.runningBlocks, page, 1);
   }
 
   private markPaintDirty(page: number): void {
@@ -542,6 +564,8 @@ export class PdfSession {
     });
     this.pages.delete(index);
     this.openBlocks.delete(index);
+    this.queuedBlocks.delete(index);
+    this.runningBlocks.delete(index);
     for (const [state, page] of [...this.layoutDirty.entries()]) {
       if (page === index) this.layoutDirty.delete(state);
     }
@@ -787,6 +811,8 @@ export class PdfSession {
     this.queue.clear();
     this.pages.clear();
     this.openBlocks.clear();
+    this.queuedBlocks.clear();
+    this.runningBlocks.clear();
     this.clearStreamingLayouts();
   }
 
@@ -842,10 +868,20 @@ export class PdfSession {
     const generation = this.generation;
     const gate = this.gatePage();
     // Serial work keeps strict one-page-at-a-time ordering. A wide parallel GPU session may
-    // fill otherwise idle slots from a small following-page window once the gate page's queued
-    // work has been dispatched; page-major priorities still make the earliest page win first.
+    // look ahead only after every block on the gate page has been dispatched and that page is
+    // down to its small running tail. Even then only a few later jobs join, so their prompts
+    // cannot turn the reader's visible page into the slowest part of the document again.
     const lookahead = this.concurrency > 1 ? this.pageLookahead : 0;
     const lastEligible = gate + lookahead;
+    const gateOpen = Number.isFinite(gate) ? PdfSession.countOf(this.openBlocks, gate) : 0;
+    const gateQueued = Number.isFinite(gate) ? PdfSession.countOf(this.queuedBlocks, gate) : 0;
+    const gateRunning = Number.isFinite(gate) ? PdfSession.countOf(this.runningBlocks, gate) : 0;
+    const gateIdle = Math.max(0, gateOpen - gateQueued - gateRunning);
+    const gateInTail = gateQueued + gateIdle === 0 && gateRunning <= PDF_GATE_TAIL_RUNNING;
+    let lookaheadRunning = 0;
+    for (const [page, count] of this.runningBlocks) {
+      if (page > gate) lookaheadRunning += count;
+    }
     while (this.running < this.concurrency) {
       const next = this.queue.peek();
       if (!next) break;
@@ -855,8 +891,12 @@ export class PdfSession {
         continue;
       }
       if (job.page > lastEligible) break;
+      if (job.page > gate && (!gateInTail || lookaheadRunning >= PDF_LOOKAHEAD_MAX_RUNNING)) {
+        break;
+      }
       this.queue.dequeue();
       this.transitionState(job.state, job.page, 'running');
+      if (job.page > gate) lookaheadRunning += 1;
       this.running += 1;
       void this.run(job, signal, generation).finally(() => {
         if (this.generation !== generation) return;

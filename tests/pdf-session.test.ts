@@ -1320,6 +1320,75 @@ describe('PdfSession stream handling', () => {
     );
   });
 
+  it('holds later pages until the gate page is down to its running tail', async () => {
+    const started: string[] = [];
+    let releaseEarly!: () => void;
+    let releaseTail!: () => void;
+    let releaseLater!: () => void;
+    const earlyGate = new Promise<void>((resolve) => {
+      releaseEarly = resolve;
+    });
+    const tailGate = new Promise<void>((resolve) => {
+      releaseTail = resolve;
+    });
+    const laterGate = new Promise<void>((resolve) => {
+      releaseLater = resolve;
+    });
+    const engine = engineOf(async function* (segments) {
+      const text = segments[0]?.text ?? '';
+      started.push(text);
+      if (text.includes('Early')) await earlyGate;
+      if (text.includes('Tail')) await tailGate;
+      if (text.includes('Later')) await laterGate;
+      yield { id: segments[0]?.id ?? 'b1', final: '訳' };
+    });
+    const session = sessionOf(engine, { concurrency: 8, pageLookahead: 1 });
+    session.addPage(0, {
+      ...layoutOf('Early one.'),
+      blocks: [
+        block('Early one.'),
+        block('Early two.'),
+        block('Early three.'),
+        block('Tail one.'),
+        block('Tail two.'),
+      ],
+    });
+    session.addPage(1, {
+      ...layoutOf('Later one.'),
+      blocks: [
+        block('Later one.'),
+        block('Later two.'),
+        block('Later three.'),
+        block('Later four.'),
+        block('Later five.'),
+      ],
+    });
+
+    await waitFor(() => started.length >= 5);
+    expect(started.some((text) => text.includes('Later'))).toBe(false);
+
+    releaseEarly();
+    await waitFor(() =>
+      session
+        .pageBlocks(0)
+        .slice(0, 3)
+        .every((state) => state.state === 'done'),
+    );
+    await waitFor(() => started.filter((text) => text.includes('Later')).length >= 4);
+    expect(started.filter((text) => text.includes('Later'))).toHaveLength(4);
+    expect(
+      session
+        .pageBlocks(0)
+        .slice(3)
+        .map((state) => state.state),
+    ).toEqual(['running', 'running']);
+
+    releaseTail();
+    await waitFor(() => started.filter((text) => text.includes('Later')).length >= 5);
+    releaseLater();
+    await waitFor(() => [0, 1].every((page) => session.pageBlocks(page).every(isPdfBlockSettled)));
+  });
+
   it('keeps strict page order on a serial session even when lookahead is configured', async () => {
     const started: string[] = [];
     const engine = engineOf(async function* (segments) {
