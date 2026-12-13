@@ -26,7 +26,9 @@ interface RuntimeModelManagerOptions extends ModelManagerOptions {
 }
 
 export class ModelManager extends ModelStoreManager {
-  private loaded: LoadedModel | null = null;
+  // Capture the store generation at publication, not at disposal: deletion may already
+  // have begun by the time another caller initiates release.
+  private loaded: { model: LoadedModel; deletion: Promise<void> | undefined } | null = null;
   private loadChain: Promise<void> = Promise.resolve();
   private generation = 0;
   private readonly deletions = new Map<ModelId, Promise<void>>();
@@ -44,11 +46,11 @@ export class ModelManager extends ModelStoreManager {
   }
 
   get loadedModel(): LoadedModel | null {
-    return this.loaded;
+    return this.loaded?.model ?? null;
   }
 
   protected override get loadedId(): ModelId | undefined {
-    return this.loaded?.id;
+    return this.loadedModel?.id;
   }
 
   protected override unloadModel(): Promise<void> {
@@ -88,10 +90,9 @@ export class ModelManager extends ModelStoreManager {
   }
 
   private async releaseLoaded(): Promise<void> {
-    const current = this.loaded;
+    if (!this.loaded) return;
+    const { model: current, deletion } = this.loaded;
     this.loaded = null;
-    if (!current) return;
-    const deletion = this.deletions.get(current.id);
 
     try {
       await current.runtime.dispose();
@@ -131,7 +132,8 @@ export class ModelManager extends ModelStoreManager {
       this.queued.delete(request);
       if (deletion) await deletion;
       if (cancelled()) throw abortError();
-      if (this.loaded && this.matchesLoaded(this.loaded, modelId, selection)) return this.loaded;
+      const current = this.loadedModel;
+      if (current && this.matchesLoaded(current, modelId, selection)) return current;
 
       await this.releaseLoaded();
       if (cancelled()) throw abortError();
@@ -171,7 +173,7 @@ export class ModelManager extends ModelStoreManager {
       }
       this.beforeLoading = null;
       const loaded: LoadedModel = { id: modelId, runtime, selection };
-      this.loaded = loaded;
+      this.loaded = { model: loaded, deletion };
       this.notify({ id: modelId, state: 'loaded', received: total, total, progress: 1 });
       if (cancelled()) throw abortError();
       return loaded;

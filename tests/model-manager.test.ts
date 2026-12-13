@@ -636,6 +636,30 @@ describe('ModelManager', () => {
     },
   );
 
+  it('does not publish ready after deletion when an unload races cleanup', async () => {
+    const store = new MemoryFileStore();
+    await seedVerified(store);
+    const statuses: string[] = [];
+    const runtime = new FakeRuntime(() => 'old');
+    const released = deferred<void>();
+    vi.spyOn(runtime, 'dispose').mockImplementation(() => released.promise);
+    const manager = new ModelManager({
+      store,
+      entries: entryRecord(ENTRY),
+      createRuntime: async () => runtime,
+      onStatus: (status) => statuses.push(status.state),
+    });
+    await manager.ensureLoaded(ENTRY.id, SELECTION);
+    const deleting = manager.deleteModel(ENTRY.id);
+    const unloading = manager.unload();
+    await flushTasks();
+    released.resolve();
+    await Promise.all([deleting, unloading]);
+    expect(runtime.dispose).toHaveBeenCalledOnce();
+    expect(statuses.at(-1)).toBe('absent');
+    expect(await manager.status(ENTRY.id)).toMatchObject({ state: 'absent' });
+  });
+
   it('does not cancel the other model or re-open a file while it is being deleted', async () => {
     const store = new MemoryFileStore();
     await seedVerified(store);
