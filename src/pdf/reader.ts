@@ -106,6 +106,8 @@ export interface ReaderOptions {
   document: PdfDocument;
   engine: PdfEngine;
   labels: ReaderLabels;
+  /** Sticky header covering the top of the pages, if present. */
+  toolbar?: HTMLElement | null;
   targetLanguage: string;
   form: Formality;
   /**
@@ -181,15 +183,16 @@ export interface ReaderProgress {
 export function focusedPdfPage(
   pages: readonly { index: number; top: number; bottom: number }[],
   viewHeight: number,
+  viewTop = 0,
 ): number | null {
-  if (viewHeight <= 0) return null;
+  if (viewHeight <= viewTop) return null;
   let best: number | null = null;
   let bestVisible = 0;
   let bestTop = Infinity;
   for (const page of pages) {
-    const visible = Math.min(page.bottom, viewHeight) - Math.max(page.top, 0);
+    const visible = Math.min(page.bottom, viewHeight) - Math.max(page.top, viewTop);
     if (visible <= 0) continue;
-    const top = Math.abs(page.top);
+    const top = Math.abs(page.top - viewTop);
     if (visible > bestVisible + 1 || (Math.abs(visible - bestVisible) <= 1 && top < bestTop)) {
       bestVisible = visible;
       bestTop = top;
@@ -227,6 +230,17 @@ export class PdfReader {
   private overflowNote: { element: PageElement; state: BlockState } | null = null;
   private readonly onDocumentClick = (event: MouseEvent) => this.closeOverflowNote(event);
   private readonly pageElements = new Map<number, PageElement>();
+  private readonly toolbar: HTMLElement | null;
+  private readonly nearPages = new Set<number>();
+  private readonly residentPages = new Set<number>();
+  private focusFrame: number | null = null;
+  private readonly scheduleFocus = () => {
+    if (this.focusFrame !== null || this.destroyed) return;
+    this.focusFrame = window.requestAnimationFrame(() => {
+      this.focusFrame = null;
+      if (!this.destroyed) this.updateFocus();
+    });
+  };
   private readonly observer: IntersectionObserver;
   private readonly resizeObserver: ResizeObserver | null;
   private readonly geometries: PageGeometry[];
@@ -287,6 +301,7 @@ export class PdfReader {
     this.root.dataset.bilingual = 'false';
     this.document = options.document;
     this.labels = { ...options.labels };
+    this.toolbar = options.toolbar ?? null;
     this.onProgress = options.onProgress;
     this.geometries = [...geometries];
     this.geometryByIndex = new Map(geometries.map((geometry) => [geometry.index, geometry]));
@@ -313,7 +328,7 @@ export class PdfReader {
     this.installStyle();
     this.buildPages();
     this.scale = this.fitScale();
-    this.applyScale();
+    this.applyScale(true);
 
     this.observer = new IntersectionObserver(
       (entries) => this.onIntersect(entries),
@@ -327,6 +342,10 @@ export class PdfReader {
     this.resizeObserver =
       typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => this.refit());
     this.resizeObserver?.observe(this.root);
+    if (this.toolbar) this.resizeObserver?.observe(this.toolbar);
+    // A scroll can change the dominant page without crossing either preload boundary.
+    window.addEventListener('scroll', this.scheduleFocus, { passive: true });
+    window.addEventListener('resize', this.scheduleFocus);
     document.addEventListener('click', this.onDocumentClick);
   }
 
@@ -477,10 +496,14 @@ export class PdfReader {
       }
       const sourceNode = row.firstElementChild;
       const translatedNode = row.lastElementChild;
-      if (sourceNode) sourceNode.textContent = source;
-      if (translatedNode) translatedNode.textContent = translation;
-      row.dataset.state = item.failed ? 'failed' : translation.length > 0 ? 'translated' : 'kept';
-      row.dataset.role = item.role;
+      // A stream update in a different row must not detach text the reader has selected.
+      if (sourceNode && sourceNode.textContent !== source) sourceNode.textContent = source;
+      if (translatedNode && translatedNode.textContent !== translation) {
+        translatedNode.textContent = translation;
+      }
+      const state = item.failed ? 'failed' : translation.length > 0 ? 'translated' : 'kept';
+      if (row.dataset.state !== state) row.dataset.state = state;
+      if (row.dataset.role !== item.role) row.dataset.role = item.role;
     }
     for (const [key, row] of element.bilingualRows) {
       if (live.has(key)) continue;
@@ -858,6 +881,9 @@ export class PdfReader {
     this.pageOcrCache.clear();
     this.observer.disconnect();
     this.resizeObserver?.disconnect();
+    window.removeEventListener('scroll', this.scheduleFocus);
+    window.removeEventListener('resize', this.scheduleFocus);
+    if (this.focusFrame !== null) window.cancelAnimationFrame(this.focusFrame);
     document.removeEventListener('click', this.onDocumentClick);
     this.session.dispose();
     this.style?.remove();
@@ -985,12 +1011,16 @@ export class PdfReader {
 
   private refit(): void {
     const next = this.fitScale();
-    if (Math.abs(next - this.scale) < 0.01) return;
+    if (Math.abs(next - this.scale) < 0.01) {
+      // The toolbar can wrap or a bilingual row can grow without changing page width.
+      this.scheduleFocus();
+      return;
+    }
     this.scale = next;
     this.applyScale();
   }
 
-  private applyScale(): void {
+  private applyScale(initial = false): void {
     for (const [index, element] of this.pageElements) {
       const geometry = this.geometryByIndex.get(index);
       if (!geometry) continue;
@@ -1014,7 +1044,7 @@ export class PdfReader {
       cancelPageDraw(element);
     }
     this.paint();
-    this.redrawVisiblePages();
+    this.redrawVisiblePages(initial);
     this.updateFocus();
     void this.parseNext();
   }
@@ -1032,22 +1062,34 @@ export class PdfReader {
    * changes the canvas CSS size without that crossing, so visible pages have to be redrawn
    * here or they keep the bitmap from the previous width.
    */
-  private redrawVisiblePages(): void {
-    for (const [index, element] of this.pageElements) {
-      if (!this.pageNearViewport(element.host)) continue;
-      void this.drawPage(index);
+  private redrawVisiblePages(initial: boolean): void {
+    // Seed before the observer's first delivery. After that, don't discard pages still
+    // in its band on refit: they may become visible without another enter notification.
+    if (initial) {
+      for (const [index, element] of this.pageElements) {
+        if (this.pageNearViewport(element.host)) this.nearPages.add(index);
+      }
     }
+    for (const index of this.nearPages) void this.drawPage(index);
   }
 
   private onIntersect(entries: IntersectionObserverEntry[]): void {
+    if (this.destroyed) return;
+    let entered = false;
     for (const entry of entries) {
-      if (!entry.isIntersecting) continue;
       const index = Number((entry.target as HTMLElement).dataset.page);
       if (!Number.isFinite(index)) continue;
+      if (!entry.isIntersecting) {
+        this.nearPages.delete(index);
+        continue;
+      }
+      entered = true;
+      this.nearPages.add(index);
       void this.drawPage(index);
-      void this.parseNext();
     }
     this.updateFocus();
+    this.releaseFarPages();
+    if (entered) void this.parseNext();
   }
 
   /**
@@ -1061,15 +1103,15 @@ export class PdfReader {
   private updateFocus(): void {
     const view = globalThis.innerHeight || this.root.clientHeight || 0;
     const pages: { index: number; top: number; bottom: number }[] = [];
-    for (const [index, element] of this.pageElements) {
-      const rect = element.host.getBoundingClientRect();
-      pages.push({ index, top: rect.top, bottom: rect.bottom });
+    for (const index of this.nearPages) {
+      const rect = this.pageElements.get(index)?.host.getBoundingClientRect();
+      if (rect) pages.push({ index, top: rect.top, bottom: rect.bottom });
     }
-    const nearest = focusedPdfPage(pages, view);
+    const top = Math.max(0, this.toolbar?.getBoundingClientRect().bottom ?? 0);
+    const nearest = focusedPdfPage(pages, view, top);
     if (nearest === null || nearest === this.focus) return;
     this.focus = nearest;
     this.session.focusPage(nearest);
-    this.releaseFarPages();
   }
 
   /**
@@ -1078,9 +1120,13 @@ export class PdfReader {
    * whole file; the page is redrawn when it comes near again.
    */
   private releaseFarPages(): void {
-    for (const [index, element] of this.pageElements) {
-      if (Math.abs(index - this.focus) <= 4) continue;
-      if (!element.drawn && element.renderTask === undefined) continue;
+    for (const index of this.residentPages) {
+      // Short pages can span more than four indices in the same viewport. Evict
+      // only after leaving the preload band, so a return will always trigger a draw.
+      if (this.nearPages.has(index) || Math.abs(index - this.focus) <= 4) continue;
+      this.residentPages.delete(index);
+      const element = this.pageElements.get(index);
+      if (!element) continue;
       cancelPageDraw(element);
       // The cancelled task, if any, still owns the detached canvas. This one is unused.
       element.canvas.width = 0;
@@ -1094,6 +1140,7 @@ export class PdfReader {
     const element = this.pageElements.get(index);
     if (!element || this.destroyed) return;
     if (element.drawn) return;
+    this.residentPages.add(index);
 
     // Capture the generation *after* cancelling so an in-flight draw from a previous
     // call cannot share this number and write `data-render-failed` when it is dropped.
@@ -2087,10 +2134,12 @@ export class PdfReader {
     const pages: ExportPage[] = [];
     for (const geometry of this.geometries) {
       if (options.signal?.aborted) throw new DOMException('Export cancelled', 'AbortError');
-      // Bring the viewer's own canvas up to date as well as the high-resolution copy below.
-      await this.drawPage(geometry.index);
       const element = this.pageElements.get(geometry.index);
       if (!element) continue;
+      // Export renders its own bitmap. Don't repopulate off-screen viewer canvases that
+      // scrolling deliberately released, including the copies used in two-pane modes.
+      if (!element.drawn && this.pageNearViewport(element.host))
+        await this.drawPage(geometry.index);
 
       // Re-render the original at export resolution rather than stretching the on-screen
       // bitmap. Cover geometry is in viewer CSS pixels, so it is scaled by the same factor.

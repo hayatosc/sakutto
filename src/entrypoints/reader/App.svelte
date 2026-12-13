@@ -302,6 +302,7 @@
     reader = new PdfReader(root, geometries, {
       document: document_,
       engine: readerEngine,
+      toolbar: document.querySelector<HTMLElement>('.toolbar'),
       targetLanguage,
       form: settings?.form ?? 'polite',
       ops,
