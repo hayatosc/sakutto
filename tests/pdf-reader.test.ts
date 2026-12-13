@@ -1296,6 +1296,77 @@ describe('PdfReader viewport observer', () => {
       },
     );
 
+    it.each(['ready', 'loaded', 'tier', 'reshow'] as const)(
+      'retires all download prompts before slow recognition resumes on %s',
+      async (mode) => {
+        vi.useFakeTimers();
+        const { reader, recognize, root, download } = scan(async () => status('absent'), 3);
+        const pending = Promise.withResolvers<OcrResult>();
+        recognize.mockRejectedValueOnce(new PdfOcrModelMissingError('Need OCR'));
+        recognize.mockImplementationOnce(() => pending.promise);
+        try {
+          reader.start();
+          await vi.advanceTimersByTimeAsync(0);
+          const queued = pageHost(root, 2);
+          const stale = queued.querySelector<HTMLButtonElement>('.sakutto-ocr-download');
+          expect(stale?.disabled).toBe(false);
+          if (mode === 'ready') {
+            reader.updateOcrDownload(status('downloading'));
+            expect(queued.querySelector('.sakutto-ocr-progress')?.textContent).toBe('50%');
+          }
+          if (mode === 'tier') reader.setOcrTier('high');
+          else if (mode === 'reshow') {
+            reader.setVisible(false);
+            reader.setVisible(true);
+          } else reader.updateOcrDownload(status(mode));
+          expect(root.querySelectorAll('.sakutto-ocr-prompt')).toHaveLength(0);
+          await vi.advanceTimersByTimeAsync(15_000);
+          expect(recognize).toHaveBeenCalledTimes(2);
+          expect(queued.dataset.ocrFailed).toBeUndefined();
+          expect(queued.dataset.pageEmpty).not.toBe('true');
+          stale?.click();
+          expect(download).not.toHaveBeenCalled();
+          pending.resolve(scannedResult);
+          await vi.advanceTimersByTimeAsync(0);
+          expect(reader.coverage(2)[0]?.sourceText).toBe(scannedResult.text);
+        } finally {
+          pending.resolve(scannedResult);
+          reader.destroy();
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it('ignores a late failure and a detached button after a fresh miss', async () => {
+      vi.useFakeTimers();
+      const { reader, recognize, root, download } = scan(async () => status('absent'));
+      const response = Promise.withResolvers<boolean>();
+      recognize.mockRejectedValue(new PdfOcrModelMissingError('Need OCR'));
+      download.mockImplementationOnce(() => response.promise);
+      try {
+        reader.start();
+        await vi.advanceTimersByTimeAsync(0);
+        const stale = root.querySelector<HTMLButtonElement>('.sakutto-ocr-download');
+        stale?.click();
+        expect(download).toHaveBeenCalledOnce();
+        reader.retryOcr();
+        await vi.advanceTimersByTimeAsync(0);
+        response.resolve(false);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(root.querySelector('.sakutto-ocr-message')?.textContent).toBe('Need OCR');
+        const fresh = root.querySelector<HTMLButtonElement>('.sakutto-ocr-download');
+        expect(fresh?.disabled).toBe(false);
+        stale?.dispatchEvent(new MouseEvent('click'));
+        expect(download).toHaveBeenCalledOnce();
+        fresh?.click();
+        expect(download).toHaveBeenCalledTimes(2);
+      } finally {
+        response.resolve(false);
+        reader.destroy();
+        vi.useRealTimers();
+      }
+    });
+
     it('bounds retries when the status and recognition disagree', async () => {
       vi.useFakeTimers();
       const inspect = vi.fn(async () => status('ready'));

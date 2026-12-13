@@ -675,7 +675,15 @@ export class PdfReader {
       this.retryableOcr.add(page);
       this.ocrRetryAttempts.delete(page);
       this.pageOcrCache.delete(page);
-      delete this.pageElements.get(page)?.host.dataset.ocrModelMissing;
+      // Recognition is serial and may take seconds per page. Retire every old prompt
+      // now, leaving the original visible until that page actually starts recognition.
+      const element = this.pageElements.get(page);
+      if (element?.host.dataset.ocrModelMissing === 'true') {
+        delete element.host.dataset.ocrModelMissing;
+        delete element.host.dataset.ocrFailed;
+        delete element.host.dataset.pageEmpty;
+        element.missing.replaceChildren();
+      }
     }
     for (const page of this.retryableOcr) this.ocrRetryNotBefore.set(page, 0);
     if (this.visible) void this.parseNext();
@@ -769,7 +777,8 @@ export class PdfReader {
   }
 
   private async startOcrDownload(): Promise<void> {
-    if (!this.onOcrDownload || this.ocrDownloadBusy) return;
+    const missing = this.missingBundle;
+    if (!missing || !this.onOcrDownload || this.ocrDownloadBusy || this.destroyed) return;
     this.ocrProgressRevision += 1;
     this.ocrDownloadBusy = true;
     this.setOcrDownloadBusy(true);
@@ -780,7 +789,7 @@ export class PdfReader {
     } catch {
       started = false;
     }
-    if (started || this.destroyed || tier !== (this.ocr?.tier ?? DEFAULT_OCR_TIER)) return;
+    if (started || this.destroyed || this.missingBundle !== missing) return;
     this.ocrDownloadBusy = false;
     this.setOcrDownloadBusy(false);
     const message = this.labels.ocrDownloadFailed;
@@ -820,7 +829,7 @@ export class PdfReader {
       button.addEventListener('click', (event) => {
         event.preventDefault();
         event.stopPropagation();
-        void this.startOcrDownload();
+        if (element.missing.contains(button)) void this.startOcrDownload();
       });
       prompt.append(button);
     }
