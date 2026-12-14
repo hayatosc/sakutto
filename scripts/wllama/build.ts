@@ -41,6 +41,10 @@ const PATCH_MARKERS: ReadonlyArray<readonly [string, string]> = [
     'ctx->param_arena.flush(ctx->global_ctx->queue);',
   ],
   ['llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp', 'ggml_webgpu_append_mmvq_columns(ctx, src0'],
+  [
+    'llama.cpp/ggml/src/ggml-webgpu/wgsl-shaders/mul_mat_vec.wgsl',
+    'let batch_idx = wg_linear % total_batches;',
+  ],
   ['llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp', 'ggml_webgpu: device ready'],
   ['llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp', 'ggml_webgpu_try_request_device'],
   ['llama.cpp/ggml/src/ggml-webgpu/ggml-webgpu.cpp', 'ggml_webgpu: device features:'],
