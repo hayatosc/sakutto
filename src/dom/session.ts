@@ -58,6 +58,7 @@ import {
 } from '@/shared/plain-text-line-breaks';
 import { canonicalPageLanguage, isAlreadyTargetLanguage, languageOf } from './detect';
 import { FrameWindowListener } from './frame-windows';
+import { SELECTION_REPLACE_ATTR, replaceRangeText } from './selection-replace';
 import {
   collectDocuments,
   collectShadowRoots,
@@ -225,6 +226,8 @@ export interface SessionPreferences {
   popupWidth?: number;
   /** False hides normal page progress; action and error states still use the bar. */
   showPageBar?: boolean;
+  /** Show a selection translation over the highlighted text instead of in the popup. */
+  selectionReplace?: boolean;
   /** How source line breaks are reflected in a selection translation. Missing means `none`. */
   plainTextLineBreaks?: PlainTextLineBreakMode;
   /** How a finished page block appears in replace mode. Missing means `stream`. */
@@ -334,6 +337,8 @@ interface Live {
    * lines, and such a request says it is finished only when all of its lines are.
    */
   partAlone: boolean[];
+  /** Selection only: the range snapshot the reader highlighted, kept for in-place display. */
+  range?: Range | null;
   /** Selection only: normalized source, its model input, and the break map. */
   plainSource?: string;
   plainBreakMap?: PlainTextBreakMap;
@@ -368,6 +373,8 @@ interface InflightBatch {
 export interface PageSelectionSnapshot {
   text: string;
   rect: DOMRect;
+  /** A snapshot of the range, when there is one. Callers must re-check that it is still connected. */
+  range?: Range | null;
 }
 
 /**
@@ -398,7 +405,20 @@ export function capturePageSelection(
   isOwnUi: (node: Node) => boolean = () => false,
 ): PageSelectionSnapshot | null {
   const selection = readPageSelection(doc, isOwnUi);
-  return selection && { text: selection.text, rect: selection.rect };
+  return selection && { text: selection.text, rect: selection.rect, range: selection.range };
+}
+
+function isSelectionReplaceNode(node: Node | null): boolean {
+  if (node === null) return false;
+  const element = node instanceof Element ? node : node.parentElement;
+  return element !== null && element.closest(`[${SELECTION_REPLACE_ATTR}]`) !== null;
+}
+
+function rangeTouchesSelectionReplace(current: Document, range: Range): boolean {
+  for (const holder of current.querySelectorAll(`[${SELECTION_REPLACE_ATTR}]`)) {
+    if (range.intersectsNode(holder)) return true;
+  }
+  return false;
 }
 
 function readPageSelection(doc: Document, isOwnUi: (node: Node) => boolean): PageSelection | null {
@@ -407,8 +427,14 @@ function readPageSelection(doc: Document, isOwnUi: (node: Node) => boolean): Pag
     if (!selection || selection.isCollapsed || selection.rangeCount === 0) continue;
     const text = selection.toString().trim();
     if (text.length === 0 || !hasTranslatableText(text)) continue;
-    const endpoint = selection.anchorNode ?? selection.focusNode;
-    if (endpoint && isOwnUi(endpoint)) continue;
+    if (
+      isSelectionReplaceNode(selection.anchorNode) ||
+      isSelectionReplaceNode(selection.focusNode) ||
+      (selection.anchorNode !== null && isOwnUi(selection.anchorNode)) ||
+      (selection.focusNode !== null && isOwnUi(selection.focusNode))
+    ) {
+      continue;
+    }
     // A field the reader is typing in reports its value as the document selection.
     if (isTypedTextSelection(current.activeElement, text)) continue;
     let range: Range;
@@ -417,13 +443,20 @@ function readPageSelection(doc: Document, isOwnUi: (node: Node) => boolean): Pag
     } catch {
       continue;
     }
+    if (rangeTouchesSelectionReplace(current, range)) continue;
     return {
       text,
       rect: selectionViewportRect(range, current, doc),
-      range: selection.rangeCount === 1 ? range : null,
+      range: selection.rangeCount === 1 ? range.cloneRange() : null,
     };
   }
   return null;
+}
+
+/** The frozen range still covers the text the translation was requested for. */
+function matchesSelectionSource(range: Range, source: string): boolean {
+  const normalize = (text: string): string => text.replace(/\s+/gu, ' ').trim();
+  return normalize(range.toString()) === normalize(source);
 }
 
 export interface PageSessionOptions {
@@ -477,6 +510,7 @@ export function preferencesFor(
     popupSize: settings.translationPopupSize,
     popupWidth: settings.translationPopupWidth,
     showPageBar: settings.showPageBar,
+    selectionReplace: settings.selectionReplace,
     plainTextLineBreaks: settings.plainTextLineBreaks,
     reveal: settings.translationReveal,
     auto: rule.auto,
@@ -552,6 +586,8 @@ export class PageSession {
   private selection: Live | null = null;
   /** True while the selection popover is the thing the user is looking at. */
   private selectionShown = false;
+  /** Undo for a selection that was shown in place instead of in the popup. */
+  private selectionRestore: (() => void) | null = null;
   /** Quiet on hosts the reader turned Sakutto off for, until an explicit action arrives. */
   private selectionOffersSuppressed = false;
   private selectionTimer: ReturnType<typeof setTimeout> | null = null;
@@ -819,7 +855,7 @@ export class PageSession {
       event.preventDefault();
       event.stopPropagation();
       if (this.onPageCommand) this.onPageCommand('selection');
-      else this.translateSelection(selected.text, selected.rect);
+      else this.translateSelection(selected.text, selected.rect, true, selected.range);
     };
     this.onFocusIn = (event) => this.showHover(event);
     this.onFocusOut = (event) => this.hideHover(event);
@@ -1049,6 +1085,7 @@ export class PageSession {
   }
 
   restore(): void {
+    this.revertSelectionReplacement();
     this.active = false;
     this.cancelScheduledStatePublish();
     this.cancelScheduledPerfWrite();
@@ -1124,7 +1161,7 @@ export class PageSession {
     await this.onSitePatch?.({ display });
   }
 
-  translateSelection(text: string, rect?: DOMRect, reveal = true): void {
+  translateSelection(text: string, rect?: DOMRect, reveal = true, range?: Range | null): void {
     if (this.disposed) return;
     const mode = this.prefs.plainTextLineBreaks ?? 'none';
     // `none` is the historical path: trim the ends but keep the reader's internal
@@ -1147,8 +1184,9 @@ export class PageSession {
 
     this.queue.remove((item) => item.role === 'selection' && item.state !== 'running');
     const { engineText, breakMap } = plainTextTranslationInput(source, mode);
-    const next = this.createSelection(source, engineText, breakMap, anchor);
+    const next = this.createSelection(source, engineText, breakMap, anchor, range ?? null);
     this.supersedeSelection(next);
+    this.revertSelectionReplacement();
     if (reveal) {
       this.selectionShown = true;
       this.overlay.hideSelectionIcon();
@@ -1176,11 +1214,15 @@ export class PageSession {
   translateDocumentSelection(): void {
     const selected = this.readSelection();
     if (!selected) return;
-    this.translateSelection(selected.text, selected.rect);
+    this.translateSelection(selected.text, selected.rect, true, selected.range);
   }
 
   private readSelection(): PageSelection | null {
-    return readPageSelection(this.doc, (node) => this.overlay.contains(node));
+    return readPageSelection(this.doc, (node) => {
+      if (this.overlay.contains(node)) return true;
+      const element = node instanceof Element ? node : node.parentElement;
+      return element !== null && isOwnUi(element);
+    });
   }
 
   /**
@@ -1208,9 +1250,14 @@ export class PageSession {
     const selected = this.readSelection();
     if (!selected) {
       this.overlay.hideSelectionIcon();
-      if (!this.selectionShown && this.selection) this.dismissSelection();
+      // The selectionchange caused by our own in-place write must not undo it.
+      if (!this.selectionShown && this.selection && !this.selectionRestore) {
+        this.dismissSelection();
+      }
       return;
     }
+    // A new selection replaces any in-place translation still on screen.
+    if (this.selectionRestore) this.revertSelectionReplacement();
     const source = plainTextSelectionSource(
       selected.text,
       this.prefs.plainTextLineBreaks ?? 'none',
@@ -1229,7 +1276,7 @@ export class PageSession {
       this.dismissSelection();
     }
     this.overlay.showSelectionIcon(selected.rect);
-    if (prefetch) this.translateSelection(selected.text, selected.rect, false);
+    if (prefetch) this.translateSelection(selected.text, selected.rect, false, selected.range);
   }
 
   /**
@@ -1254,7 +1301,7 @@ export class PageSession {
   private activateSelectionIcon(): void {
     const selected = this.readSelection();
     if (selected) {
-      this.translateSelection(selected.text, selected.rect, true);
+      this.translateSelection(selected.text, selected.rect, true, selected.range);
       return;
     }
     if (this.selection?.rect) this.revealSelection();
@@ -1280,6 +1327,13 @@ export class PageSession {
       );
       return;
     }
+    if (
+      this.prefs.selectionReplace &&
+      item.state === 'done' &&
+      this.replaceSelectionInPlace(item, text)
+    ) {
+      return;
+    }
     const pending = text.trim().length === 0;
     this.overlay.showSelection(
       item.rect,
@@ -1288,6 +1342,28 @@ export class PageSession {
       pending,
       this.prefs.targetLanguage,
     );
+  }
+
+  /** Write the finished selection translation into the page. False keeps the popup. */
+  private replaceSelectionInPlace(item: Live, text: string): boolean {
+    if (this.selectionRestore) return true;
+    // Translated blocks already own their DOM; the popup keeps the span out of them.
+    if (this.active) return false;
+    const range = item.range;
+    if (!range || !matchesSelectionSource(range, item.source)) return false;
+    const undo = replaceRangeText(this.doc, range, text);
+    if (!undo) return false;
+    this.selectionRestore = undo;
+    this.selectionShown = false;
+    this.overlay.hideSelection();
+    this.overlay.hideSelectionIcon();
+    return true;
+  }
+
+  /** Put the original selection text back after an in-place translation. */
+  private revertSelectionReplacement(): void {
+    this.selectionRestore?.();
+    this.selectionRestore = null;
   }
 
   private followSelection(): void {
@@ -1351,6 +1427,7 @@ export class PageSession {
       item.partError = [];
       item.model?.block.removeAttribute('data-sakutto-pending');
     }
+    this.revertSelectionReplacement();
     this.selection = null;
     this.selectionShown = false;
     this.clearSelectionOffer();
@@ -1602,6 +1679,7 @@ export class PageSession {
     engineText: string,
     breakMap: PlainTextBreakMap | null,
     rect: DOMRect,
+    range: Range | null,
   ): Live {
     return {
       id: this.allocateId(),
@@ -1637,11 +1715,13 @@ export class PageSession {
       lastPieceAt: 0,
       partSource: [],
       partAlone: [],
+      range,
     };
   }
 
   private dismissSelection(): void {
     this.clearSelectionOffer();
+    this.revertSelectionReplacement();
     const current = this.selection;
     this.selection = null;
     this.selectionShown = false;
@@ -1703,6 +1783,7 @@ export class PageSession {
         item.model.block.removeAttribute('data-sakutto-pending');
       }
     }
+    this.revertSelectionReplacement();
     this.selection = null;
     this.selectionShown = false;
     this.clearSelectionOffer();
@@ -2882,7 +2963,12 @@ export class PageSession {
     if (text.trim().length === 0) return;
 
     if (item.role === 'selection') {
-      if (!this.selectionShown || item !== this.selection || !item.rect) return;
+      if (item !== this.selection || !item.rect) return;
+      // Prefetch completes without revealing the popup; only an explicit selection replaces.
+      if (!this.selectionShown) return;
+      if (!partial && this.prefs.selectionReplace) {
+        if (this.replaceSelectionInPlace(item, stripPlaceholderTokens(text))) return;
+      }
       this.overlay.showSelection(
         item.rect,
         stripPlaceholderTokensNotInSource(text, item.source),
