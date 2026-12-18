@@ -2,6 +2,26 @@
 
 Release sections are added by `pnpm release`. Each section lists commit subjects since the previous `vX.Y.Z` tag.
 
+## [1.15.2] - 2026-12-18
+
+### Improvements
+
+- **Selection translations can be shown in place.** An optional setting replaces the highlighted text with its translation instead of opening the popup. Dismissing the selection, selecting something else, or restoring the page brings the original back. (#327, closes #37, thanks @jyhro)
+
+### Bug Fixes
+
+- **Replace view no longer shows the original text on hover by default.** Hovering or focusing a translated block no longer opens the original-text tooltip unless the new setting is turned on. Bilingual view and the selection icon are unchanged. (#364)
+
+### Thanks
+
+- @jyhro — selection translations shown in place (#327)
+
+### 日本語
+
+- **選択した訳文をページ上に表示できるようになりました。** 設定をオンにすると、ポップアップの代わりに、選択した原文を訳文で置き換えます。選択を解除するか、別の場所を選ぶか、ページを元に戻すと原文に戻ります。(#327、#37 を解決、@jyhro さんの貢献)
+- **置換表示で、訳文にマウスを載せても原文のツールチップが出なくなりました。** 新しい設定をオンにしない限り、訳文にマウスを重ねたりフォーカスしたりしても原文のツールチップは表示されません。対訳表示と選択アイコンの動作は変わりません。(#364)
+- 謝辞: このリリースに貢献してくださった @jyhro さん（#327）、ありがとうございました。
+
 ## [1.15.1] - 2026-12-15
 
 ### Improvements
