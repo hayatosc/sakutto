@@ -226,6 +226,8 @@ export interface SessionPreferences {
   popupWidth?: number;
   /** False hides normal page progress; action and error states still use the bar. */
   showPageBar?: boolean;
+  /** Shows the original-text tooltip on hover in replace view; missing means off. */
+  showOriginalOnHover?: boolean;
   /** Show a selection translation over the highlighted text instead of in the popup. */
   selectionReplace?: boolean;
   /** How source line breaks are reflected in a selection translation. Missing means `none`. */
@@ -510,6 +512,7 @@ export function preferencesFor(
     popupSize: settings.translationPopupSize,
     popupWidth: settings.translationPopupWidth,
     showPageBar: settings.showPageBar,
+    showOriginalOnHover: settings.showOriginalOnHover,
     selectionReplace: settings.selectionReplace,
     plainTextLineBreaks: settings.plainTextLineBreaks,
     reveal: settings.translationReveal,
@@ -917,6 +920,10 @@ export class PageSession {
     }
     if (next.display !== previous.display) this.repaintAll();
     else if (next.reveal !== previous.reveal) this.revealer.flush();
+    const hoverWasAllowed =
+      previous.display === 'bilingual' || previous.showOriginalOnHover === true;
+    const hoverAllowed = next.display === 'bilingual' || next.showOriginalOnHover === true;
+    if (hoverWasAllowed && !hoverAllowed) this.overlay.hideOriginal();
     if (
       (next.popupSize ?? TRANSLATION_POPUP_SIZE_DEFAULT) !==
       (previous.popupSize ?? TRANSLATION_POPUP_SIZE_DEFAULT)
@@ -4142,6 +4149,7 @@ export class PageSession {
   }
 
   private showHover(event: Event): void {
+    if (this.prefs.display !== 'bilingual' && this.prefs.showOriginalOnHover !== true) return;
     const block = blockFromEvent(event);
     if (!block) return;
     const item = this.liveByBlock.get(block);

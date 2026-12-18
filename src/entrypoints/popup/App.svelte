@@ -566,6 +566,17 @@
     }
   }
 
+  async function setShowOriginalOnHover(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    try {
+      settings = await saveSettings({ showOriginalOnHover: input.checked });
+      settingsError = null;
+    } catch {
+      settingsError = 'save';
+      input.checked = settings?.showOriginalOnHover === true;
+    }
+  }
+
   async function setVideoCaptions(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
     captionPermissionError = false;
@@ -1142,6 +1153,17 @@
               chip
               onChange={(language: TargetLanguage) => void changeTarget(language)}
             />
+            <label class="switch-row">
+              <span>{t('showOriginalOnHoverLabel')}</span>
+              <input
+                class="switch"
+                type="checkbox"
+                role="switch"
+                data-sakutto="show-original-on-hover"
+                checked={shownSettings.showOriginalOnHover}
+                onchange={setShowOriginalOnHover}
+              />
+            </label>
             <label class="switch-row">
               <span>{t('videoCaptionsSetting')}</span>
               <input

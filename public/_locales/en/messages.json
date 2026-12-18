@@ -296,6 +296,12 @@
   "selectionCopyFailed": {
     "message": "Could not copy the translation. Select it and copy it yourself."
   },
+  "showOriginalOnHoverLabel": {
+    "message": "Show the original text on hover in replace view"
+  },
+  "showOriginalOnHoverHelp": {
+    "message": "In replace view, hovering a translated block shows its original text. Off keeps the tooltip hidden while you read; bilingual view is unchanged."
+  },
   "selectionReplaceLabel": {
     "message": "Show selection translations in place"
   },

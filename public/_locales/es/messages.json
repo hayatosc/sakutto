@@ -296,6 +296,12 @@
   "selectionCopyFailed": {
     "message": "No se pudo copiar la traducción. Selecciónela y cópiela usted mismo."
   },
+  "showOriginalOnHoverLabel": {
+    "message": "Mostrar el texto original al pasar el cursor en la vista de reemplazo"
+  },
+  "showOriginalOnHoverHelp": {
+    "message": "En la vista de reemplazo, al pasar el cursor sobre un bloque traducido se muestra su texto original. Desactivado mantiene la sugerencia oculta mientras lees; la vista bilingüe no cambia."
+  },
   "selectionReplaceLabel": {
     "message": "Mostrar la traducción de la selección en el lugar"
   },

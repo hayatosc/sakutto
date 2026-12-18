@@ -296,6 +296,12 @@
   "selectionCopyFailed": {
     "message": "La traduction n'a pas pu être copiée. Sélectionnez-la et copiez-la vous-même."
   },
+  "showOriginalOnHoverLabel": {
+    "message": "Afficher le texte original au survol en vue de remplacement"
+  },
+  "showOriginalOnHoverHelp": {
+    "message": "En vue de remplacement, survoler un bloc traduit affiche son texte original. Désactivé, l'infobulle reste masquée pendant la lecture ; la vue bilingue reste inchangée."
+  },
   "selectionReplaceLabel": {
     "message": "Afficher la traduction de la sélection sur place"
   },

@@ -3438,7 +3438,7 @@ describe('page session', () => {
     const session = start(
       document,
       immediate((text) => `訳:${text}`, 'chrome'),
-      { targetLanguage: 'cs' },
+      { targetLanguage: 'cs', showOriginalOnHover: true },
     );
 
     await session.translate();
@@ -3969,6 +3969,7 @@ describe('page session', () => {
           leadAt = performance.now() - started;
         }
       }),
+      { showOriginalOnHover: true },
     );
 
     try {
@@ -4194,6 +4195,7 @@ describe('page session', () => {
     const session = start(
       document,
       immediate((text) => `訳:${text}`),
+      { showOriginalOnHover: true },
     );
 
     await session.translate();
@@ -7677,6 +7679,108 @@ describe('selection popup translated-text scroll', () => {
     expect(scrollTop).toBe(360);
     await session.whenIdle();
     expect(scrollTop).toBe(360);
+  });
+});
+
+describe('original-text hover tooltip in replace view', () => {
+  function selectLead(): void {
+    const lead = document.querySelector('#lead');
+    if (!lead) throw new Error('missing lead');
+    const range = document.createRange();
+    range.selectNodeContents(lead);
+    const selection = document.getSelection();
+    if (!selection) throw new Error('missing selection');
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+
+  function mockSelectionRects(): { restore: () => void } {
+    const anchor = new DOMRect(20, 40, 120, 18);
+    const rects = vi.spyOn(Range.prototype, 'getClientRects').mockImplementation(
+      () =>
+        ({
+          length: 1,
+          item: (index: number) => (index === 0 ? anchor : null),
+        }) as unknown as DOMRectList,
+    );
+    const box = vi.spyOn(Range.prototype, 'getBoundingClientRect').mockReturnValue(anchor);
+    return {
+      restore: () => {
+        rects.mockRestore();
+        box.mockRestore();
+      },
+    };
+  }
+
+  function icon(): HTMLElement {
+    const node = document.querySelector('sakutto-select');
+    if (!(node instanceof HTMLElement)) throw new Error('missing selection icon');
+    return node;
+  }
+
+  function tip(): HTMLElement {
+    const node = document.querySelector('sakutto-tip');
+    if (!(node instanceof HTMLElement)) throw new Error('missing tooltip');
+    return node;
+  }
+
+  it('keeps the hover tooltip off by default without affecting selection', async () => {
+    document.documentElement.lang = 'en';
+    document.body.innerHTML = '<p id="lead">Osaka is a designated city.</p>';
+    const rects = mockSelectionRects();
+    const session = start(
+      document,
+      immediate((text) => `訳:${text}`),
+    );
+
+    try {
+      await session.translate();
+      await session.whenIdle();
+
+      const lead = document.querySelector('#lead');
+      lead?.dispatchEvent(
+        new PointerEvent('pointerover', { bubbles: true, clientX: 12, clientY: 12 }),
+      );
+      lead?.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      expect(tip().hidden).toBe(true);
+
+      selectLead();
+      document.dispatchEvent(new Event('selectionchange'));
+      document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(icon().hidden).toBe(false);
+    } finally {
+      rects.restore();
+    }
+  });
+
+  it('shows the hover tooltip after opting in and hides it when turned off', async () => {
+    document.documentElement.lang = 'en';
+    document.body.innerHTML = '<p id="lead">Osaka is a designated city.</p>';
+    const session = start(
+      document,
+      immediate((text) => `訳:${text}`),
+    );
+
+    await session.translate();
+    await session.whenIdle();
+    const lead = document.querySelector('#lead');
+    const hover = (): void => {
+      lead?.dispatchEvent(
+        new PointerEvent('pointerover', { bubbles: true, clientX: 12, clientY: 12 }),
+      );
+    };
+
+    hover();
+    expect(tip().hidden).toBe(true);
+
+    session.setPreferences(preferences({ showOriginalOnHover: true }));
+    hover();
+    expect(tip().hidden).toBe(false);
+    expect(uiShadow(tip())?.textContent).toContain('Osaka is a designated city.');
+
+    session.setPreferences(preferences({ showOriginalOnHover: false }));
+    expect(tip().hidden).toBe(true);
   });
 });
 

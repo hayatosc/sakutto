@@ -296,6 +296,12 @@
   "selectionCopyFailed": {
     "message": "Tidak dapat menyalin terjemahannya. Pilih dan salin sendiri."
   },
+  "showOriginalOnHoverLabel": {
+    "message": "Tampilkan teks asli saat kursor diarahkan di tampilan pengganti"
+  },
+  "showOriginalOnHoverHelp": {
+    "message": "Di tampilan pengganti, mengarahkan kursor ke blok terjemahan menampilkan teks aslinya. Saat nonaktif, tooltip tetap tersembunyi selama membaca; tampilan dua bahasa tidak berubah."
+  },
   "selectionReplaceLabel": {
     "message": "Tampilkan terjemahan pilihan di tempat"
   },

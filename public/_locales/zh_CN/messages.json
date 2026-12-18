@@ -296,6 +296,12 @@
   "selectionCopyFailed": {
     "message": "无法复制译文。请选择该内容并自行复制。"
   },
+  "showOriginalOnHoverLabel": {
+    "message": "在替换视图中悬停时显示原文"
+  },
+  "showOriginalOnHoverHelp": {
+    "message": "在替换视图中，将鼠标悬停在已翻译的段落上会显示原文。关闭后阅读时提示会保持隐藏；双语视图不变。"
+  },
   "selectionReplaceLabel": {
     "message": "在页面内显示所选翻译"
   },

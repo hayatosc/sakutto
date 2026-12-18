@@ -296,6 +296,12 @@
   "selectionCopyFailed": {
     "message": "無法複製譯文。請選取並自行複製。"
   },
+  "showOriginalOnHoverLabel": {
+    "message": "在取代檢視中將游標停留時顯示原文"
+  },
+  "showOriginalOnHoverHelp": {
+    "message": "在取代檢視中，將游標停留在已翻譯的段落上會顯示原文。關閉後閱讀時提示會保持隱藏；雙語檢視不變。"
+  },
   "selectionReplaceLabel": {
     "message": "在頁面內顯示所選翻譯"
   },
