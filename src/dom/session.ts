@@ -261,6 +261,7 @@ export interface PageViewState {
   segmentsPerSecond: number | null;
   /** Visible prose the page had when translation started that never got a translation. */
   skipped: number;
+  paused: boolean;
 }
 
 type LiveState = 'idle' | 'deferred' | 'queued' | 'running' | 'done';
@@ -401,6 +402,8 @@ export interface BlockPerfEntry {
 
 type PageSelection = PageSelectionSnapshot & { range: Range | null };
 
+const selectionRangeText = new WeakMap<Range, string>();
+
 /** Capture a document selection now; later awaits must not depend on it still existing. */
 export function capturePageSelection(
   doc: Document,
@@ -446,10 +449,12 @@ function readPageSelection(doc: Document, isOwnUi: (node: Node) => boolean): Pag
       continue;
     }
     if (rangeTouchesSelectionReplace(current, range)) continue;
+    const snapshot = selection.rangeCount === 1 ? range.cloneRange() : null;
+    if (snapshot) selectionRangeText.set(snapshot, snapshot.toString());
     return {
       text,
       rect: selectionViewportRect(range, current, doc),
-      range: selection.rangeCount === 1 ? range.cloneRange() : null,
+      range: snapshot,
     };
   }
   return null;
@@ -457,6 +462,9 @@ function readPageSelection(doc: Document, isOwnUi: (node: Node) => boolean): Pag
 
 /** The frozen range still covers the text the translation was requested for. */
 function matchesSelectionSource(range: Range, source: string): boolean {
+  // Selection.toString() can insert paragraph breaks that Range.toString() does not.
+  const original = selectionRangeText.get(range);
+  if (original !== undefined) return range.toString() === original;
   const normalize = (text: string): string => text.replace(/\s+/gu, ' ').trim();
   return normalize(range.toString()) === normalize(source);
 }
@@ -570,7 +578,10 @@ export class PageSession {
   private detectedLanguage: string | null = null;
   private disposed = false;
   private active = false;
+  /** Tab hidden — stop scheduling until visible again. */
   private paused = false;
+  /** Reader-requested pause mid-translation. */
+  private userPaused = false;
   private pendingScans = 0;
   private initialScanComplete = false;
   private scanChain: Promise<void> = Promise.resolve();
@@ -754,6 +765,8 @@ export class PageSession {
       onAlways: () => {
         void this.rememberAlways();
       },
+      onPause: () => this.pauseTranslation(),
+      onResume: () => this.resumeTranslation(),
     });
 
     this.onVisibility = () => {
@@ -1002,11 +1015,12 @@ export class PageSession {
       tokensPerSecond: rates.tokensPerSecond,
       segmentsPerSecond: rates.segmentsPerSecond,
       skipped: this.active ? this.skippedProse() : 0,
+      paused: this.userPaused,
     };
   }
 
   async handle(
-    command: 'toggle' | 'restore' | 'bilingual' | 'selection' | 'compose',
+    command: 'toggle' | 'restore' | 'bilingual' | 'selection' | 'compose' | 'pause' | 'resume',
   ): Promise<void> {
     if (command === 'toggle' || command === 'bilingual' || command === 'selection') {
       const now = Date.now();
@@ -1035,6 +1049,55 @@ export class PageSession {
       case 'compose':
         // Handled by ComposeController in the content script, which owns the focused field.
         return;
+      case 'pause':
+        this.pauseTranslation();
+        return;
+      case 'resume':
+        this.resumeTranslation();
+        return;
+    }
+  }
+
+  pauseTranslation(): void {
+    if (
+      !this.active ||
+      this.userPaused ||
+      !this.trackedPages().some((item) => item.state === 'queued' || item.state === 'running')
+    ) {
+      return;
+    }
+    this.invalidatePaints();
+    this.userPaused = true;
+    this.overlay.hideStatus();
+    if (this.scanTimer !== null) {
+      clearTimeout(this.scanTimer);
+      this.scanTimer = null;
+    }
+    this.abortBatches((batch) => batch.owners.some((item) => item.role === 'page'), true);
+    this.noteProgressDirty();
+    this.publishState();
+    this.resolveIdle();
+  }
+
+  resumeTranslation(): void {
+    if (!this.active || !this.userPaused) return;
+    this.reconcilePausedMutations();
+    this.userPaused = false;
+    this.overlay.showStatus(this.labels.translating ?? this.labels.selectionPending);
+    this.requeueIdlePageWork();
+    void this.scanThenPump();
+    this.publishState();
+  }
+
+  private requeueIdlePageWork(): void {
+    for (const item of this.live.values()) {
+      if (item.role !== 'page' || item.state !== 'idle') continue;
+      if (item.translation.length > 0) {
+        item.state = 'done';
+        continue;
+      }
+      if (item.model?.block.isConnected === false) continue;
+      this.enqueue(item, true);
     }
   }
 
@@ -1092,7 +1155,9 @@ export class PageSession {
   }
 
   restore(): void {
+    if (this.userPaused) this.reconcilePausedMutations();
     this.revertSelectionReplacement();
+    this.userPaused = false;
     this.active = false;
     this.cancelScheduledStatePublish();
     this.cancelScheduledPerfWrite();
@@ -1185,6 +1250,7 @@ export class PageSession {
       (current.state === 'queued' || current.state === 'running' || current.state === 'done')
     ) {
       current.rect = anchor;
+      current.range = range ?? null;
       if (reveal) this.revealSelection();
       return;
     }
@@ -1357,7 +1423,7 @@ export class PageSession {
     // Translated blocks already own their DOM; the popup keeps the span out of them.
     if (this.active) return false;
     const range = item.range;
-    if (!range || !matchesSelectionSource(range, item.source)) return false;
+    if (!range || !matchesSelectionSource(range, item.plainSource ?? item.source)) return false;
     const undo = replaceRangeText(this.doc, range, text);
     if (!undo) return false;
     this.selectionRestore = undo;
@@ -1678,6 +1744,7 @@ export class PageSession {
     this.markPerfDirty();
     this.liveByBlock.set(block, item);
     this.observeBlock(block);
+    if (this.userPaused) return;
     this.enqueue(item);
   }
 
@@ -1970,7 +2037,11 @@ export class PageSession {
       return false;
     }
 
-    if (leader.state === 'done' && this.adoptFinishedCoalesced(item, leader, key)) {
+    if (
+      !this.userPaused &&
+      leader.state === 'done' &&
+      this.adoptFinishedCoalesced(item, leader, key)
+    ) {
       return true;
     }
     if (leader.state === 'running' && this.joinRunningCoalesced(item, leader)) {
@@ -2087,6 +2158,10 @@ export class PageSession {
     if (this.paused) return;
 
     this.startQueuedSelection();
+    if (this.userPaused) {
+      this.resolveIdle();
+      return;
+    }
 
     const concurrency = translationConcurrencyFor(
       this.prefs.tier,
@@ -3718,6 +3793,7 @@ export class PageSession {
           item.state = 'done';
           continue;
         }
+        if (this.userPaused && item.state !== 'running') continue;
         item.state = 'idle';
         item.partText = [];
         item.partFinal = [];
@@ -3727,7 +3803,9 @@ export class PageSession {
         // Every piece is requested again after this abort. No mark from the interrupted
         // attempt may block the replacement partials, and no stale flush may fire later.
         this.keepFinalShownParts(item);
-        if (this.navigating && item.model) this.revealer.forget(item.model.block);
+        if ((this.navigating || this.userPaused) && item.model) {
+          this.revealer.forget(item.model.block);
+        }
         item.model?.block.removeAttribute('data-sakutto-pending');
         if (requeue && this.active && !this.navigating && item.model?.block.isConnected !== false) {
           this.enqueue(item);
@@ -3918,13 +3996,17 @@ export class PageSession {
     if (this.serverFault && this.labels.engineFailed && view.pending === 0) {
       return this.labels.engineFailed;
     }
-    const base =
-      view.pending > 0
+    const base = this.userPaused
+      ? (this.labels.barPaused?.(wholeBlocks(view), view.total) ??
+        this.labels.barProgress(wholeBlocks(view), view.total))
+      : view.pending > 0
         ? this.labels.barProgress(wholeBlocks(view), view.total)
         : view.skipped > 0
           ? this.labels.barPartial(view.skipped)
           : this.labels.barDone;
-    if (view.tokensPerSecond === null || view.segmentsPerSecond === null) return base;
+    if (this.userPaused || view.tokensPerSecond === null || view.segmentsPerSecond === null) {
+      return base;
+    }
     return `${base} · ${this.labels.barRate(formatRate(view.tokensPerSecond), formatRate(view.segmentsPerSecond))}`;
   }
 
@@ -4113,6 +4195,7 @@ export class PageSession {
     }
     const view = this.state();
     this.progressDirty = false;
+    if (this.userPaused) this.overlay.hideStatus();
     // `translated` is what the popup and the e2e suite read, so it may only appear when
     // the page really is translated. Leftover source prose keeps the page `partial`.
     const scanPending =
@@ -4123,11 +4206,13 @@ export class PageSession {
     // The final payload must be complete before the translated marker becomes visible to
     // a bench or an e2e reader. Intermediate snapshots stay on the coalesced path above.
     if (finished) this.writePerf(true);
-    root.dataset.sakuttoState = finished
-      ? view.skipped > 0
-        ? 'partial'
-        : 'translated'
-      : 'translating';
+    root.dataset.sakuttoState = this.userPaused
+      ? 'paused'
+      : finished
+        ? view.skipped > 0
+          ? 'partial'
+          : 'translated'
+        : 'translating';
     root.dataset.sakuttoProgress = `${String(wholeBlocks(view))}/${String(view.total)}`;
     if (view.tokensPerSecond !== null && view.segmentsPerSecond !== null) {
       root.dataset.sakuttoRate = `${formatRate(view.tokensPerSecond)} tok/s, ${formatRate(view.segmentsPerSecond)} seg/s`;
@@ -4139,13 +4224,28 @@ export class PageSession {
       this.overlay.hideBar();
       return;
     }
-    this.overlay.showBar({
+    const canPause = !finished && !this.userPaused && view.pending > 0 && !this.modelMissingFault;
+    const canResume = this.userPaused;
+    const barView = {
       text: this.barText(view),
       original: this.labels.barOriginal,
       always: view.auto === 'always' ? this.labels.barAlwaysOn : this.labels.barAlways,
       alwaysEnabled: view.auto !== 'always',
       closable: !required,
-    });
+    };
+    if (canPause && this.labels.barPause) {
+      this.overlay.showBar({
+        ...barView,
+        pauseResume: { mode: 'pause', label: this.labels.barPause },
+      });
+    } else if (canResume && this.labels.barResume) {
+      this.overlay.showBar({
+        ...barView,
+        pauseResume: { mode: 'resume', label: this.labels.barResume },
+      });
+    } else {
+      this.overlay.showBar(barView);
+    }
   }
 
   private showHover(event: Event): void {
@@ -4168,9 +4268,15 @@ export class PageSession {
     this.overlay.hideOriginal();
   }
 
+  private reconcilePausedMutations(): void {
+    for (const observer of this.observedRoots.values()) {
+      this.onMutations(observer.takeRecords());
+    }
+  }
+
   private onMutations(records: MutationRecord[]): void {
     if (!this.active) return;
-    if (this.applying > 0) {
+    if (this.applying > 0 && !this.userPaused) {
       // An X detail page can mount a lazy reply in the same tick our own paint writes the
       // main tweet's translation. Those mutation records reach us while `applying` is set,
       // so editing here would write over a half-finished segment. Queue a scan instead of
@@ -4214,20 +4320,28 @@ export class PageSession {
         const block = this.blockOf(node);
         if (block && this.liveByBlock.has(block)) stale.add(block);
       }
+      const targetBlock = this.userPaused ? this.blockOf(record.target) : null;
+      const targetModel = targetBlock ? this.liveByBlock.get(targetBlock)?.model : undefined;
       for (const node of record.removedNodes) {
-        if (this.isOwnNode(node)) continue;
+        const removedSource =
+          targetModel &&
+          !targetModel.block.contains(node) &&
+          allSlots(targetModel).some((slot) => slot.node === node);
+        if (!removedSource && this.isOwnNode(node)) continue;
         external = true;
         if (node instanceof Element && this.liveByBlock.has(node)) removed += 1;
+        if (targetBlock) stale.add(targetBlock);
       }
     }
 
     if (!external) return;
-    if (removed > 0 && this.liveByBlock.size > 0 && removed * 2 >= this.liveByBlock.size) {
+    if (!this.userPaused && removed > 0 && removed * 2 >= this.liveByBlock.size) {
       this.abortRunning(true);
     }
     this.forgetDisconnected();
     for (const block of stale) this.refreshBlock(block);
-    this.scheduleScan();
+    if (this.userPaused) this.publishState('progress');
+    else this.scheduleScan();
   }
 
   private isExpectedText(node: Node): boolean {
@@ -4327,7 +4441,11 @@ export class PageSession {
       this.pump();
       return;
     }
-    if (model && model.source === existing.source) {
+    if (
+      model &&
+      model.source === existing.source &&
+      !(this.userPaused && existing.state === 'done')
+    ) {
       if (existing.reverted) return;
       if (existing.state === 'done' && existing.translation.trim().length > 0) {
         const elapsed =
@@ -4509,7 +4627,7 @@ export class PageSession {
   }
 
   private scheduleScan(): void {
-    if (this.disposed || this.scanTimer !== null) return;
+    if (this.disposed || this.scanTimer !== null || this.userPaused) return;
     this.scanTimer = setTimeout(() => {
       this.scanTimer = null;
       if (this.disposed) return;
