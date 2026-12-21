@@ -48,6 +48,52 @@ describe('CI workflow guardrails', () => {
     expect(ci).toContain('target: [chrome, firefox]');
   });
 
+  it('retains Firefox ZIP verification, web-ext lint, and clean-room source-zip rebuild without redundant zips', () => {
+    const ci = workflowSource('ci.yml');
+    const action = normalizeEol(
+      readFileSync(
+        new URL('../.github/actions/package-extension/action.yml', import.meta.url),
+        'utf8',
+      ),
+    );
+    const wxtConfig = normalizeEol(
+      readFileSync(new URL('../wxt.config.ts', import.meta.url), 'utf8'),
+    );
+    expect(wxtConfig).toContain('zipSources: false');
+    expect(workflowJob(ci, 'package')).not.toContain('rebuild-unpacked:');
+    expect(action).not.toContain('rebuild-unpacked:');
+    expect(action).toContain('run: pnpm zip:firefox');
+    expect(action).toContain('run: pnpm lint:firefox');
+    expect(action).toContain('pnpm source:firefox');
+    expect(action).toContain(
+      'cd /tmp/sakutto-firefox-src\n          pnpm install --frozen-lockfile\n          pnpm build:firefox',
+    );
+    expect(action).toContain(
+      'node scripts/compare-extension-builds.ts .output/firefox-mv3 /tmp/sakutto-firefox-src/.output/firefox-mv3',
+    );
+    expect(action).toContain("steps.playwright-cache.outputs.cache-hit != 'true'");
+  });
+
+  it('runs the caption quality specs in their own job without duplicating them in the shards', () => {
+    const ci = workflowSource('ci.yml');
+    const excludes = workflowJob(ci, 'e2e').match(/--grep-invert '([^']+)'/u)?.[1];
+    expect(excludes).toBeDefined();
+    const pattern = new RegExp(excludes ?? '', 'u');
+    const { scripts } = JSON.parse(
+      readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+    ) as { scripts: Record<string, string> };
+    const files = readdirSync(new URL('../e2e/', import.meta.url))
+      .filter((file) => file.endsWith('.spec.ts'))
+      .filter((file) => pattern.test(`${file} example test title`));
+    expect(files.length).toBeGreaterThan(0);
+    expect(files.map((file) => `e2e/${file}`).sort()).toEqual(
+      (scripts['caption:quality']?.match(/e2e\/[^ ]+\.spec\.ts/gu) ?? []).sort(),
+    );
+    expect(workflowJob(ci, 'caption-quality')).toContain(
+      "if: ${{ github.event_name != 'pull_request' || (needs.changes.outputs.code == 'true' && needs.changes.outputs.site-only != 'true') }}",
+    );
+  });
+
   it('keeps quality jobs on every PR', () => {
     const ci = workflowSource('ci.yml');
     expect(ci).toContain('pnpm lint');
@@ -74,7 +120,8 @@ describe('CI workflow guardrails', () => {
 
     const unitJob = workflowJob(ci, 'checks-unit');
     expect(unitJob).toContain('fetch-depth: 0');
-    expect(unitJob).toContain('pnpm test\n');
+    expect(unitJob).toContain('shard: [1, 2]');
+    expect(unitJob).toContain('pnpm test --shard=${{ matrix.shard }}/2');
     expect(unitJob).toContain('pnpm bench:pdf:layout');
     expect(unitJob).toContain('pnpm bench:equality --check');
     expect(unitJob).not.toContain('pnpm test:e2e');
@@ -88,10 +135,10 @@ describe('CI workflow guardrails', () => {
     expect(pinnedJob).not.toContain('needs: changes');
 
     const e2eJob = workflowJob(ci, 'e2e');
-    expect(e2eJob).toContain('shard: [1, 2, 3, 4]');
-    expect(e2eJob).toContain('pnpm test:e2e --shard=${{ matrix.shard }}/4');
+    expect(e2eJob).toContain('shard: [1, 2, 3, 4, 5, 6]');
+    expect(e2eJob).toContain('pnpm test:e2e --shard=${{ matrix.shard }}/6');
     expect(e2eJob).toContain(
-      "if: ${{ github.event_name != 'pull_request' || needs.changes.outputs.code == 'true' }}",
+      "if: ${{ github.event_name != 'pull_request' || (needs.changes.outputs.code == 'true' && needs.changes.outputs.site-only != 'true') }}",
     );
     expect(e2eJob).toContain('playwright-chromium-');
     expect(e2eJob).toContain('pnpm exec playwright install chromium');
