@@ -2,6 +2,23 @@
 
 Release sections are added by `pnpm release`. Each section lists commit subjects since the previous `vX.Y.Z` tag.
 
+## [1.15.3] - 2026-12-21
+
+### Improvements
+
+- **Pause and resume page translation midway.** While a long page is being translated, you can pause to keep the blocks already translated and leave the rest in the original language. Resume continues with the remaining blocks, and restoring the page still returns the whole page to the original. (#365)
+- **In-place selection translation works for more selections.** When the optional setting shows selection translations in place, selections that start or end inside links or other inline formatting, and selections that span several paragraphs, are now replaced on the page instead of falling back to the popup. (#365)
+
+### Bug Fixes
+
+- **Selections across several blocks keep their layout when replaced in place.** Selecting across a heading and list items, for example, no longer packs the whole translation into the first block and leaves the following blocks empty. Each block is translated and replaced separately, and Esc or a click elsewhere restores all of them together. (#366)
+
+### 日本語
+
+- **ページ翻訳を途中で一時停止・再開できるようになりました。** 長いページを翻訳している途中で一時停止すると、訳し終えたブロックは訳文のまま残り、残りのブロックは原文のままになります。再開すると残りの翻訳を続け、「原文に戻す」はこれまでどおりページ全体を原文に戻します。(#365)
+- **選択した訳文のページ上への置き換えが、より多くの選択範囲で効くようになりました。** 設定をオンにして選択した訳文をページ上に表示するとき、リンクなどの書式の途中から始まる・終わる選択や、複数の段落をまたぐ選択でも、ポップアップに切り替わらずページ上で訳文に置き換わります。(#365)
+- **複数のブロックをまたいで選択してページ上で置き換えたとき、レイアウトが崩れなくなりました。** たとえば見出しと箇条書きをまたいで選択した場合に、訳文全体が先頭のブロックに詰め込まれて後続のブロックが空になることがなくなりました。ブロックごとに翻訳して置き換え、Esc キーか別の場所のクリックでまとめて元に戻します。(#366)
+
 ## [1.15.2] - 2026-12-18
 
 ### Improvements
