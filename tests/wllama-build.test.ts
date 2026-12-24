@@ -452,4 +452,28 @@ bool ggml_webgpu_correctness_probe(webgpu_context ctx) {
     const build = readFileSync(new URL('../scripts/wllama/build.ts', import.meta.url), 'utf8');
     expect(build).toContain('let batch_idx = wg_linear % total_batches;');
   });
+
+  it('shares CPU matrix rows between threads as each one becomes free', () => {
+    const patch = readFileSync(
+      new URL('../scripts/wllama/patches/0025-wasm-gemm-work-sharing.patch', import.meta.url),
+      'utf8',
+    );
+    expect(patch).toContain('ggml_threadpool_chunk_set(params->threadpool, params->nth);');
+    expect(patch).toContain('chunk = ggml_threadpool_chunk_add(params->threadpool, 1)');
+    // the counter is shared, so no thread may enter or leave while another still draws from it
+    expect(patch.match(/^\+ {4}ggml_barrier\(params->threadpool\);$/gm)).toHaveLength(2);
+    expect(patch.match(/^diff --git /gm)).toHaveLength(1);
+  });
+
+  it('converts f16 values four at a time without per-element tables', () => {
+    const patch = readFileSync(
+      new URL('../scripts/wllama/patches/0026-wasm-simd-f16-conversion.patch', import.meta.url),
+      'utf8',
+    );
+    const added = patch.split('\n').filter((line) => line.startsWith('+'));
+    expect(added.join('\n')).toContain('wasm_u32x4_load16x4(p)');
+    expect(added.join('\n')).toContain('wasm_v128_store64_lane(p,');
+    expect(added.some((line) => /GGML_CPU_FP(16_TO_FP32|32_TO_FP16)/.test(line))).toBe(false);
+    expect(patch.match(/^diff --git /gm)).toHaveLength(1);
+  });
 });
