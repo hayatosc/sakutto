@@ -476,4 +476,20 @@ bool ggml_webgpu_correctness_probe(webgpu_context ctx) {
     expect(added.some((line) => /GGML_CPU_FP(16_TO_FP32|32_TO_FP16)/.test(line))).toBe(false);
     expect(patch.match(/^diff --git /gm)).toHaveLength(1);
   });
+
+  it('uses the i16 dot kernels on x86 only', () => {
+    const patch = readFileSync(
+      new URL('../scripts/wllama/patches/0027-wasm-gemm-x86-i16-dot.patch', import.meta.url),
+      'utf8',
+    );
+    expect(patch).toContain('static const bool x86_dot = detect_x86_dot();');
+    expect(patch.match(/^\+ +if \(wasm_gemm::x86_dot\) \{$/gm)).toHaveLength(2);
+    for (const kernel of ['dot_q4_K_q8_K_nc', 'dot_q6_K_q8_K_nc']) {
+      for (const columns of [4, 2, 1]) {
+        expect(patch).toContain(`wasm_gemm::${kernel}<${columns}, wasm_gemm::dot_i16>`);
+        expect(patch).toContain(`wasm_gemm::${kernel}<${columns}, wasm_gemm::dot_i32>`);
+      }
+    }
+    expect(patch.match(/^diff --git /gm)).toHaveLength(1);
+  });
 });
